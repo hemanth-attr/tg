@@ -1,3 +1,4 @@
+import html
 import logging
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
@@ -64,7 +65,7 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.answer_callback_query(query.id, "❌ You have not joined all channels yet!", show_alert=True)
 
 async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, template_name: str):
-    """Delivers a file."""
+    """Delivers a file and tracks the download."""
     chat_id = update.effective_chat.id
     
     template = await db.get_template(template_name)
@@ -82,6 +83,10 @@ async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, templ
         elif template['file_type'] == "video":
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
             await context.bot.send_video(chat_id=chat_id, video=template['file_id'], caption="🎉 Here is your requested file!")
+        
+        # Track download
+        await db.increment_download_count(template_name)
+            
     except Exception as e:
         logger.error(f"Error sending file: {e}")
         await context.bot.send_message(chat_id, "❌ Sorry, I couldn't deliver the file at this time.")
@@ -103,6 +108,11 @@ async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_join_message(update, context, template_name)
 
 async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Upload a file as a template with optional version and changelog.
+    Usage: /upload <name> [version] [changelog text]
+    Reply to a file/photo/video.
+    """
     user = update.effective_user
     chat = update.effective_chat
     if chat.type != "private":
@@ -114,7 +124,14 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return 
         
     if not update.message.reply_to_message or not (update.message.reply_to_message.document or update.message.reply_to_message.photo or update.message.reply_to_message.video):
-        await update.message.reply_text("Reply to a file/photo/video with `/upload <name>`", parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text(
+            "📦 **Upload Template**\n"
+            "Reply to a file/photo/video with:\n"
+            "`/upload <name>`\n"
+            "`/upload <name> <version>`\n"
+            "`/upload <name> <version> <changelog>`",
+            parse_mode=ParseMode.MARKDOWN
+        )
         return
         
     if not context.args:
@@ -122,6 +139,9 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
         
     name = context.args[0].lower()
+    version = context.args[1] if len(context.args) > 1 else None
+    changelog = " ".join(context.args[2:]) if len(context.args) > 2 else None
+    
     msg = update.message.reply_to_message
     
     file_id = ""
@@ -136,5 +156,85 @@ async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         file_id = msg.video.file_id
         file_type = "video"
         
-    await db.add_template(name, file_id, file_type, user.id)
-    await update.message.reply_text(f"✅ Template `{name}` saved successfully!", parse_mode=ParseMode.MARKDOWN)
+    await db.add_template(name, file_id, file_type, user.id, version=version, changelog=changelog)
+    
+    result = f"✅ Template `{name}` saved successfully!"
+    if version:
+        result += f"\n📦 Version: `{version}`"
+    if changelog:
+        result += f"\n📝 Changelog: {changelog}"
+    
+    await update.message.reply_text(result, parse_mode=ParseMode.MARKDOWN)
+    
+    # Auto-announce to channels if version is provided
+    if version:
+        announce_text = (
+            f"🆕 <b>New Version Available!</b>\n\n"
+            f"📦 <b>{html.escape(name.upper())}</b> v{html.escape(version)}\n"
+        )
+        if changelog:
+            announce_text += f"\n✨ <b>What's new:</b>\n{html.escape(changelog)}\n"
+        
+        announce_text += f"\n<i>Use the bot to download the latest version.</i>"
+        
+        for channel_id in CHANNEL_DATA.keys():
+            try:
+                await context.bot.send_message(
+                    chat_id=channel_id,
+                    text=announce_text,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.warning(f"Failed to announce version to {channel_id}: {e}")
+
+async def dlstats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Shows download statistics. Admin only."""
+    user = update.effective_user
+    from config import SYSTEM_BOT_IDS
+    
+    # Allow in private for system admins, or in groups for group admins
+    if update.effective_chat.type != "private":
+        try:
+            admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+            admin_ids = {a.user.id for a in admins}
+            if user.id not in admin_ids and user.id not in SYSTEM_BOT_IDS:
+                await update.message.reply_text("⛔ Only admins can use this command.")
+                return
+        except Exception as e:
+            logger.warning(f"Could not fetch admins for dlstats: {e}")
+            if user.id not in SYSTEM_BOT_IDS:
+                return
+    elif user.id not in SYSTEM_BOT_IDS:
+        return
+    
+    total = await db.get_total_downloads()
+    stats = await db.get_download_stats()
+    templates = await db.get_all_templates()
+    
+    text = (
+        f"📈 <b>Download Statistics</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📦 Total Downloads: <b>{total:,}</b>\n\n"
+    )
+    
+    if stats:
+        text += "<b>📊 Per Version:</b>\n"
+        current_name = ""
+        for row in stats:
+            name = row['name']
+            if name != current_name:
+                text += f"\n📦 <b>{html.escape(name.upper())}</b>\n"
+                current_name = name
+            
+            latest = " 🆕" if row['is_latest'] else ""
+            date_str = row['release_date'].strftime("%d %b %Y") if row['release_date'] else "?"
+            text += f"  v{row['version']} — {row['download_count']:,} downloads ({date_str}){latest}\n"
+    elif templates:
+        text += "<b>📂 Available Templates:</b>\n"
+        for t in templates:
+            date_str = t['uploaded_at'].strftime("%d %b %Y") if t['uploaded_at'] else "?"
+            text += f"• {html.escape(t['name'])} ({t['file_type']}) — {date_str}\n"
+    else:
+        text += "<i>No templates uploaded yet.</i>"
+    
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)

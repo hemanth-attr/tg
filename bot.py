@@ -37,8 +37,9 @@ from modules.community.achievements import check_and_award_achievements
 from modules.community.leaderboards import top_command, top_callback
 from modules.community.welcome import process_welcome_leave
 from modules.content.rss_automation import check_rss_feeds
-from modules.content.file_delivery import verify_callback, getfile_command, send_join_message, upload_command
+from modules.content.file_delivery import verify_callback, getfile_command, send_join_message, upload_command, dlstats_command
 from modules.content.broadcast import broadcast_command
+from modules.admin.ai_assistant import ask_command
 
 # ================= Configuration =================
 from config import *
@@ -47,6 +48,7 @@ from config import *
 ML_MODEL = None
 TFIDF_VECTORIZER = None
 user_behavior = {} # In-memory flood control cache
+raid_limits = {} # Rate limiter for raid-related operations
 
 MAX_CACHE_SIZE = 10000  # Memory safety bound for in-memory dicts
 
@@ -81,28 +83,8 @@ def get_rep_title(points: int) -> str:
     if points < 100: return "Master"
     return "Legend"
 
-async def check_rss_feeds(context: ContextTypes.DEFAULT_TYPE):
-    feeds = await db.get_rss_feeds()
-    for feed in feeds:
-        try:
-            # --- FIX: Run feedparser in a separate thread to prevent bot lagging ---
-            # This prevents the bot from "freezing" while downloading the feed
-            d = await asyncio.to_thread(feedparser.parse, feed['feed_url'])
-            
-            if not d.entries: continue
-            entry = d.entries[0]
-            entry_id = entry.get('id', entry.get('link'))
-            
-            if feed['last_entry_id'] != entry_id:
-                # Use HTML to prevent crashes with special symbols in titles
-                title = html.escape(entry.title)
-                link = entry.link
-                msg = f"📰 <b>New Post!</b>\n\n<b>{title}</b>\n\n👇 Read here:\n{link}"
-                
-                await context.bot.send_message(chat_id=feed['target_chat_id'], text=msg, parse_mode=ParseMode.HTML)
-                await db.update_rss_last_entry(feed['id'], entry_id)
-        except Exception as e:
-            logger.error(f"RSS Error: {e}")
+# NOTE: check_rss_feeds is imported from modules.content.rss_automation
+# (Removed duplicate inline definition that would shadow the import)
 async def update_user_activity(chat_id: int, user_id: int):
     """Updates in-memory flood cache and persistent DB new-user count."""
     user_id_str = str(user_id)
@@ -2040,7 +2022,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except TelegramError as e: logger.error(f"Failed to send warning message: {e}")
 
     if not text:
-        if is_flood_spam(user.id):
+        # Only check media flooding if the setting is enabled for this group
+        if settings.get("media_flood_protection", True) and is_flood_spam(user.id):
             await handle_spam("flooding (media)", spam_action="delete_warn")
         return
 
@@ -2066,7 +2049,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action in ["delete_warn", "delete_mute"]:
             return
 
-    if USERNAME_REQUIRED and not user.username:
+    # Per-group username requirement (uses DB setting instead of global constant)
+    if settings.get("username_required", False) and not user.username:
         await handle_spam("no username", spam_action="delete_warn")
         return
 
@@ -2116,22 +2100,21 @@ async def setup_bot_application():
         ML_MODEL = None
         TFIDF_VECTORIZER = None
         
-    # Add handlers
+    # ===== COMMAND HANDLERS =====
+    # Core
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
-    # NEW HANDLERS
     application.add_handler(CommandHandler("report", report_command))
     application.add_handler(CommandHandler("getfile", getfile_command))
     application.add_handler(CommandHandler("ntf", ntf_command))
     application.add_handler(CommandHandler("id", id_command))
     application.add_handler(CommandHandler("info", info_command))
+    
+    # Admin Tools
     application.add_handler(CommandHandler("rscore", rscore_command))
     application.add_handler(CommandHandler("mcount", mcount_command))
     application.add_handler(CommandHandler("toprep", toprep_command))
     application.add_handler(CommandHandler("broadcast", broadcast_command))
-    application.add_handler(CommandHandler("addfeed", add_feed_command))
-    application.add_handler(CommandHandler("removefeed", remove_feed_command))
-    application.job_queue.run_repeating(check_rss_feeds, interval=1800, first=60)
     
     # LOAD SAVED SCHEDULES
     rows = await db.get_all_announcements()
@@ -2146,41 +2129,39 @@ async def setup_bot_application():
                 v = int(val[:-1])
                 secs = v * 60 if unit == 'm' else v * 3600
                 application.job_queue.run_repeating(execute_announcement, interval=secs, chat_id=c_id, data=txt, name=f"ann_{ann_id}")
-            # --- ADD THIS BLOCK ---
             elif typ == "once":
-                # For 'once', we need to check if it's still valid or just run it on delay
                 unit = val[-1].lower()
                 v = int(val[:-1])
                 secs = v * 60 if unit == 'm' else v * 3600
-                # Note: This resets the timer on restart. 
-                # For exact precision, you'd need to save the target timestamp in DB, not just "30m"
                 application.job_queue.run_once(execute_announcement, when=secs, chat_id=c_id, data=txt, name=f"ann_{ann_id}")
-            # ----------------------
         except Exception as e:
             logger.warning("Failed to recreate scheduled announcement %s: %s", row.get('id'), e)
     
+    # Group Moderation
     application.add_handler(CommandHandler("mute", mute_user, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("unmute", unmute_user_command, filters=filters.ChatType.GROUPS)) 
     application.add_handler(CommandHandler("ban", ban_user, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("unban", unban_user_command, filters=filters.ChatType.GROUPS)) 
     application.add_handler(CommandHandler("warn", warn_user_command))
     application.add_handler(CommandHandler("warnings", warnings_command, filters=filters.ChatType.GROUPS))
-    application.add_handler(CommandHandler("info", info_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("analytics", analytics_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("audit", audit_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("achievements", achievements_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("top", top_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("trust", trust_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("untrust", untrust_command, filters=filters.ChatType.GROUPS))
-    application.add_handler(CommandHandler("broadcast", broadcast_command))
+    
+    # RSS Feeds
     application.add_handler(CommandHandler("addfeed", add_feed_command, filters=filters.ChatType.GROUPS))
     application.add_handler(CommandHandler("removefeed", remove_feed_command, filters=filters.ChatType.GROUPS))
+    
+    # Config Commands
     application.add_handler(CommandHandler("set_strict_mode", set_strict_mode, filters=filters.ChatType.GROUPS)) 
     application.add_handler(CommandHandler("set_ml_check", set_ml_check, filters=filters.ChatType.GROUPS)) 
     application.add_handler(CommandHandler("set_reaction_mode", set_reaction_mode, filters=filters.ChatType.GROUPS)) 
     application.add_handler(CommandHandler("check_permissions", check_permissions, filters=filters.ChatType.GROUPS))
     
-    # --- NEW LINK COMMANDS ---
+    # Link Commands (work in private and groups)
     application.add_handler(CommandHandler("unreact", unreact_command))
     application.add_handler(CommandHandler("replyto", reply_to_command))
     application.add_handler(CommandHandler("upload", upload_command))
@@ -2188,25 +2169,28 @@ async def setup_bot_application():
     application.add_handler(CommandHandler("edit", edit_message_command))
     application.add_handler(CommandHandler("del", delete_message_command))
     application.add_handler(CommandHandler("pin", pin_message_command))
+    
+    # Admin Dashboard & AI Assistant
     application.add_handler(CommandHandler("panel", panel_command))
+    application.add_handler(CommandHandler("ask", ask_command, filters=filters.ChatType.GROUPS))
+    application.add_handler(CommandHandler("dlstats", dlstats_command))
 
-    # REPLACE WITH THIS:
-    application.add_handler(CallbackQueryHandler(dashboard_callback, pattern="^dash_.*$"))
+    # ===== CALLBACK QUERY HANDLERS =====
+    application.add_handler(CallbackQueryHandler(dashboard_callback, pattern="^(dash_|noop).*$"))
     application.add_handler(CallbackQueryHandler(top_callback, pattern=r"^top:"))
     application.add_handler(CallbackQueryHandler(verify_callback, pattern=r"^verify_"))
     application.add_handler(CallbackQueryHandler(button, pattern="^(ntf_sel_.*|cancel_warn:.*|unmute:.*|unban:.*|rep_.*|mod_hist:.*)$")) 
     
-    # --- HANDLER FOR PRIVATE REACTIONS ---
+    # ===== MESSAGE HANDLERS =====
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT, handle_private_reaction))
-
-    # --- HANDLER FOR GROUP MESSAGES ---
     application.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.ALL & ~filters.COMMAND), 
         message_handler
     ))
     
+    # ===== SCHEDULED JOBS =====
     application.job_queue.run_repeating(periodic_cleanup_job, interval=3600, first=5)
-    application.job_queue.run_repeating(check_rss_feeds, interval=900, first=10) # 15 minutes
+    application.job_queue.run_repeating(check_rss_feeds, interval=900, first=10)  # Every 15 minutes
     logger.info("Scheduled periodic warning cleanup job and RSS job.")
     
     await application.initialize()

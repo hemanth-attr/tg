@@ -270,7 +270,10 @@ async def setup_database():
                         ADD COLUMN IF NOT EXISTS flood_interval INTEGER DEFAULT 5,
                         ADD COLUMN IF NOT EXISTS raid_threshold INTEGER DEFAULT 10,
                         ADD COLUMN IF NOT EXISTS raid_window INTEGER DEFAULT 60,
-                        ADD COLUMN IF NOT EXISTS spam_action TEXT DEFAULT 'warn'
+                        ADD COLUMN IF NOT EXISTS spam_action TEXT DEFAULT 'warn',
+                        ADD COLUMN IF NOT EXISTS username_required BOOLEAN DEFAULT FALSE,
+                        ADD COLUMN IF NOT EXISTS media_flood_protection BOOLEAN DEFAULT TRUE,
+                        ADD COLUMN IF NOT EXISTS leave_auto_delete INTEGER DEFAULT 0
                     """)
                     logging.info("Verified 'chat_settings' extensions.")
                 except Exception as e:
@@ -319,10 +322,11 @@ async def get_chat_settings(chat_id: int) -> dict:
         "strict_mode": False, "ml_mode": False, "auto_reaction": False,
         "raid_protection": False, "link_mode": "normal", "welcome_enabled": True,
         "welcome_message": None, "welcome_auto_delete": 0,
-        "leave_enabled": False, "leave_message": None,
+        "leave_enabled": False, "leave_message": None, "leave_auto_delete": 0,
         "xp_enabled": False, "reputation_enabled": True, "xp_per_message": 1,
         "xp_cooldown": 60, "xp_notifications": True, "flood_threshold": 3,
-        "flood_interval": 5, "raid_threshold": 10, "raid_window": 60, "spam_action": "warn"
+        "flood_interval": 5, "raid_threshold": 10, "raid_window": 60, "spam_action": "warn",
+        "username_required": False, "media_flood_protection": True
     }
     if not pool:
         return default_settings
@@ -357,9 +361,11 @@ async def set_chat_setting(chat_id: int, setting_name: str, value):
         'strict_mode', 'ml_mode', 'auto_reaction', 
         'raid_protection', 'link_mode', 'welcome_enabled', 
         'welcome_message', 'welcome_auto_delete', 'leave_enabled', 'leave_message',
+        'leave_auto_delete',
         'xp_enabled', 'reputation_enabled', 'xp_per_message', 'xp_cooldown', 
         'xp_notifications', 'flood_threshold', 'flood_interval', 
-        'raid_threshold', 'raid_window', 'spam_action'
+        'raid_threshold', 'raid_window', 'spam_action',
+        'username_required', 'media_flood_protection'
     }
     if setting_name not in _VALID_SETTINGS:
         logging.error("Invalid setting name rejected: %s", setting_name)
@@ -461,10 +467,7 @@ async def increment_user_initial_count(chat_id: int, user_id: int, max_count: in
             chat_id, user_id, max_count
         )
 
-async def increment_total_messages(chat_id: int, user_id: int):
-    """Increments the total message count for a user (for Ranking)."""
-    pool = await get_pool()
-    if not pool: return
+# NOTE: increment_total_messages is defined below in the ADMIN SETTERS section (line ~778)
 
 # ================= ANALYTICS EVENTS (NEW) =================
 
@@ -569,6 +572,9 @@ async def get_rss_feeds():
     if not pool: return []
     async with pool.acquire() as conn:
         return await conn.fetch("SELECT * FROM rss_feeds")
+
+# Alias for module compatibility
+get_all_rss_feeds = get_rss_feeds
 
 async def add_rss_feed(url: str, chat_id: int):
     pool = await get_pool()
@@ -786,7 +792,7 @@ async def increment_total_messages(chat_id: int, user_id: int):
         """, chat_id, user_id)
 
 # ================= TEMPLATES (NEW) =================
-async def add_template(name: str, file_id: str, file_type: str, user_id: int):
+async def add_template(name: str, file_id: str, file_type: str, user_id: int, version: str = None, changelog: str = None):
     pool = await get_pool()
     if not pool: return
     async with pool.acquire() as conn:
@@ -795,12 +801,137 @@ async def add_template(name: str, file_id: str, file_type: str, user_id: int):
             VALUES ($1, $2, $3, $4)
             ON CONFLICT (name) DO UPDATE SET file_id = $2, file_type = $3, uploaded_by = $4, uploaded_at = NOW()
         """, name, file_id, file_type, user_id)
+        
+        # Track in downloads table if version is provided
+        if version:
+            # Mark old versions as not latest
+            await conn.execute("""
+                UPDATE downloads SET is_latest = FALSE WHERE name = $1
+            """, name)
+            await conn.execute("""
+                INSERT INTO downloads (name, version, file_id, changelog, is_latest, is_active)
+                VALUES ($1, $2, $3, $4, TRUE, TRUE)
+            """, name, version, file_id, changelog)
 
 async def get_template(name: str) -> dict | None:
     pool = await get_pool()
     if not pool: return None
     async with pool.acquire() as conn:
         return await conn.fetchrow("SELECT file_id, file_type FROM templates WHERE name = $1", name)
+
+async def get_all_templates():
+    """Returns all templates for listing."""
+    pool = await get_pool()
+    if not pool: return []
+    async with pool.acquire() as conn:
+        return await conn.fetch("SELECT name, file_type, uploaded_at FROM templates ORDER BY uploaded_at DESC")
+
+# ================= DOWNLOAD STATISTICS (NEW) =================
+
+async def increment_download_count(name: str):
+    """Increments the download count for the latest version of a template."""
+    pool = await get_pool()
+    if not pool: return
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            UPDATE downloads SET download_count = download_count + 1 
+            WHERE name = $1 AND is_latest = TRUE
+        """, name)
+
+async def get_download_stats() -> list:
+    """Returns download statistics for all templates."""
+    pool = await get_pool()
+    if not pool: return []
+    async with pool.acquire() as conn:
+        return await conn.fetch("""
+            SELECT name, version, download_count, release_date, is_latest
+            FROM downloads 
+            WHERE is_active = TRUE
+            ORDER BY name, release_date DESC
+        """)
+
+async def get_download_versions(name: str) -> list:
+    """Returns all versions of a specific download."""
+    pool = await get_pool()
+    if not pool: return []
+    async with pool.acquire() as conn:
+        return await conn.fetch("""
+            SELECT version, download_count, release_date, changelog, is_latest 
+            FROM downloads 
+            WHERE name = $1 AND is_active = TRUE
+            ORDER BY release_date DESC
+        """, name)
+
+async def get_total_downloads() -> int:
+    """Returns total downloads across all templates."""
+    pool = await get_pool()
+    if not pool: return 0
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT COALESCE(SUM(download_count), 0) FROM downloads WHERE is_active = TRUE") or 0
+
+# ================= AI ASSISTANT DATA (NEW) =================
+
+async def get_user_analysis_data(chat_id: int, user_id: int) -> dict:
+    """Aggregates all data about a user for the AI assistant analysis."""
+    pool = await get_pool()
+    if not pool: return {}
+    async with pool.acquire() as conn:
+        # Profile data
+        profile = await conn.fetchrow("""
+            SELECT total_messages, initial_count, first_seen 
+            FROM user_activity WHERE chat_id = $1 AND user_id = $2
+        """, chat_id, user_id)
+        
+        # Reputation
+        rep = await conn.fetchval("SELECT points FROM reputation WHERE user_id = $1", user_id)
+        
+        # Active warnings
+        warn = await conn.fetchrow("SELECT count, expiry FROM warnings WHERE chat_id = $1 AND user_id = $2", chat_id, user_id)
+        
+        # Warning history count
+        warn_hist_count = await conn.fetchval("""
+            SELECT COUNT(*) FROM warning_history WHERE chat_id = $1 AND user_id = $2
+        """, chat_id, user_id)
+        
+        # Recent warnings
+        recent_warnings = await conn.fetch("""
+            SELECT reason, action_taken, created_at FROM warning_history 
+            WHERE chat_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 5
+        """, chat_id, user_id)
+        
+        # Trust status
+        is_trusted = await conn.fetchval("SELECT 1 FROM trusted_users WHERE chat_id = $1 AND user_id = $2", chat_id, user_id)
+        
+        # XP data
+        xp_data = await conn.fetchrow("SELECT xp, level FROM user_xp WHERE chat_id = $1 AND user_id = $2", chat_id, user_id)
+        
+        # Recent audit log entries for this user
+        recent_actions = await conn.fetch("""
+            SELECT action, reason, result, timestamp FROM audit_log 
+            WHERE chat_id = $1 AND target_id = $2 ORDER BY timestamp DESC LIMIT 5
+        """, chat_id, user_id)
+        
+        # Message frequency (events in last 24h)
+        msg_24h = await conn.fetchval("""
+            SELECT COUNT(*) FROM member_events 
+            WHERE chat_id = $1 AND user_id = $2 AND event_type = 'message' 
+            AND timestamp >= NOW() - INTERVAL '1 day'
+        """, chat_id, user_id)
+        
+        return {
+            'total_messages': profile['total_messages'] if profile else 0,
+            'first_seen': profile['first_seen'] if profile else None,
+            'rep_points': rep or 0,
+            'warn_count': warn['count'] if warn else 0,
+            'warn_expiry': warn['expiry'] if warn else None,
+            'total_warnings_ever': warn_hist_count or 0,
+            'recent_warnings': [dict(r) for r in recent_warnings] if recent_warnings else [],
+            'is_trusted': bool(is_trusted),
+            'xp': xp_data['xp'] if xp_data else 0,
+            'level': xp_data['level'] if xp_data else 1,
+            'recent_actions': [dict(r) for r in recent_actions] if recent_actions else [],
+            'messages_24h': msg_24h or 0
+        }
 
 async def set_message_count(chat_id: int, user_id: int, count: int):
     """Manually sets the message count for a user in a specific group."""
