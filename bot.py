@@ -724,10 +724,14 @@ async def mcount_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Handle No Args / No Reply
     else:
+        cmd = msg.text.split()[0] if msg.text else "/command"
         await msg.reply_text(
-            "⚠️ **Usage Options:**\n"
-            "1. Reply to user: `/mcount <number>`\n"
-            "2. By Link: `/mcount <link> <number>`",
+            f"⚠️ **How to use {cmd}:**\n\n"
+            f"**Option 1:** Reply to a user's message with:\n"
+            f"`{cmd} <number>`\n\n"
+            f"**Option 2:** Provide their Username or ID:\n"
+            f"`{cmd} @username <number>`\n"
+            f"`{cmd} 123456789 <number>`",
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -790,10 +794,11 @@ async def rscore_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Handle Invalid Input
     else:
+        cmd = msg.text.split()[0] if msg.text else "/command"
         await msg.reply_text(
-            "⚠️ **Usage Options:**\n"
-            "1. Reply to user: `/rscore <number>`\n"
-            "2. By Link: `/rscore <link> <number>`",
+            f"⚠️ **How to use {cmd}:**\n\n"
+            f"**Option 1:** Reply to a user's message.\n"
+            f"**Option 2:** Provide their Username or ID\n",
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -884,18 +889,28 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Displays help information about the bot's commands."""
     help_text = (
         "🤖 **Bot Commands & Features**\n\n"
-        "**User Commands:**\n"
+        "**👥 User Commands:**\n"
         "• `/start`: Initiate the file download process (in private chat).\n"
-        "• `/help`: Show this help message.\n\n"
-        "**Admin Commands (Group Only):**\n"
+        "• `/help`: Show this help message.\n"
+        "• `/info`: View your profile, stats, and trust score.\n"
+        "• `/achievements`: View your earned achievements.\n"
+        "• `/top`: View group leaderboards (XP, Rep, Messages).\n"
+        "• `+rep` or `thanks`: Reply to a user to give reputation points.\n\n"
+        "**🛡️ Admin Commands (Group Only):**\n"
+        "• `/panel`: Open the interactive Bot Control Panel (Settings, Rules).\n"
+        "• `/ask`: Get an AI Assistant trust report on a user (reply or provide ID).\n"
         "• `/warn [reason]`: Warn a user.\n"
-        "• `/mute [user]`: Mute a user for 24 hours.\n"
-        "• `/unmute [user]`: Unmute a user.\n"
-        "• `/ban [user]`: Permanently ban a user.\n"
-        "• `/unban [user]`: Unban a user.\n"
-        "• `/set_strict_mode [on/off]`: Toggle strict mode for new users.\n"
-        "• `/set_ml_check [on/off]`: Toggle ML spam detection.\n"
-        "• `/check_permissions`: Check bot's admin rights in this chat.\n"
+        "• `/warnings`: View the warning history of the group.\n"
+        "• `/mute` / `/unmute`: Temporarily mute or unmute a user.\n"
+        "• `/ban` / `/unban`: Permanently ban or unban a user.\n"
+        "• `/trust` / `/untrust`: Add or remove a trusted user (bypasses spam checks).\n"
+        "• `/analytics [days]`: View group statistics (joins, messages, spam).\n"
+        "• `/audit`: View the moderation audit log.\n"
+        "• `/addfeed` / `/removefeed`: Manage RSS automation feeds.\n\n"
+        "**📦 File Delivery & Management (Private Chat):**\n"
+        "• `/getfile <name>`: Request a specific file download.\n"
+        "• `/upload <name> [version] [changelog]`: Upload a new template/version.\n"
+        "• `/dlstats`: View download statistics for all templates.\n"
     )
     await update.effective_message.reply_text(help_text, parse_mode=ParseMode.MARKDOWN)
 
