@@ -1,0 +1,10 @@
+Flask
+hypercorn
+python-telegram-bot[job-queue]
+python-dotenv
+unidecode
+joblib
+scikit-learn==1.6.1
+asgiref
+asyncpg
+feedparser
