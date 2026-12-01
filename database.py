@@ -246,6 +246,24 @@ async def setup_database():
                         uploaded_at TIMESTAMPTZ DEFAULT NOW()
                     )
                 """)
+                # 19. Silent Group Inbox Log (for Admin Mini App)
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS group_messages (
+                        chat_id BIGINT NOT NULL,
+                        chat_title TEXT,
+                        msg_id BIGINT NOT NULL,
+                        user_id BIGINT,
+                        sender_name TEXT,
+                        username TEXT,
+                        text TEXT,
+                        media_type TEXT,
+                        reply_to_msg_id BIGINT,
+                        reply_to_preview TEXT,
+                        is_bot BOOLEAN DEFAULT FALSE,
+                        created_at TIMESTAMPTZ DEFAULT NOW(),
+                        PRIMARY KEY (chat_id, msg_id)
+                    )
+                """)
 
                 logging.info("Database tables verified/created.")
                 
@@ -971,3 +989,123 @@ async def get_user_reputation_rank(user_id: int) -> tuple[str, int]:
         if row:
             return f"No. {row['rank_pos']}", row['points']
         return "Unranked", 0
+# ================= MINI APP GROUP INBOX =================
+
+async def save_group_message(
+    chat_id: int,
+    chat_title: str,
+    msg_id: int,
+    user_id: int | None,
+    sender_name: str,
+    username: str | None,
+    text: str,
+    media_type: str | None = None,
+    reply_to_msg_id: int | None = None,
+    reply_to_preview: str | None = None,
+    is_bot: bool = False,
+):
+    """Silently saves a group message and trims history to the latest 100 messages per group."""
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO group_messages (
+                chat_id, chat_title, msg_id, user_id, sender_name, username,
+                text, media_type, reply_to_msg_id, reply_to_preview, is_bot
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (chat_id, msg_id) DO UPDATE
+            SET text = EXCLUDED.text,
+                chat_title = EXCLUDED.chat_title,
+                media_type = COALESCE(EXCLUDED.media_type, group_messages.media_type)
+            """,
+            chat_id,
+            chat_title,
+            msg_id,
+            user_id,
+            sender_name,
+            username,
+            text,
+            media_type,
+            reply_to_msg_id,
+            reply_to_preview,
+            is_bot,
+        )
+        await conn.execute(
+            """
+            DELETE FROM group_messages
+            WHERE chat_id = $1
+              AND msg_id NOT IN (
+                  SELECT msg_id FROM group_messages
+                  WHERE chat_id = $1
+                  ORDER BY msg_id DESC
+                  LIMIT 100
+              )
+            """,
+            chat_id,
+        )
+
+
+async def update_logged_message_text(chat_id: int, msg_id: int, new_text: str):
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE group_messages SET text = $3 WHERE chat_id = $1 AND msg_id = $2",
+            chat_id,
+            msg_id,
+            new_text,
+        )
+
+
+async def get_recent_groups():
+    pool = await get_pool()
+    if not pool:
+        return []
+    async with pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT chat_id,
+                   MAX(chat_title) AS chat_title,
+                   MAX(created_at) AS last_activity,
+                   COUNT(*) AS msg_count
+            FROM group_messages
+            GROUP BY chat_id
+            ORDER BY last_activity DESC
+            """
+        )
+
+
+async def get_recent_group_messages(chat_id: int, limit: int = 80):
+    pool = await get_pool()
+    if not pool:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT msg_id, user_id, sender_name, username, text, media_type,
+                   reply_to_msg_id, reply_to_preview, is_bot, created_at
+            FROM group_messages
+            WHERE chat_id = $1
+            ORDER BY msg_id DESC
+            LIMIT $2
+            """,
+            chat_id,
+            limit,
+        )
+        return list(reversed(rows))
+
+
+async def delete_logged_message(chat_id: int, msg_id: int):
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM group_messages WHERE chat_id = $1 AND msg_id = $2",
+            chat_id,
+            msg_id,
+        )
