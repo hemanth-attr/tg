@@ -4,26 +4,92 @@ import hmac
 import json
 import logging
 import time
+from datetime import datetime, timedelta, time as dt_time
 from urllib.parse import parse_qsl
 
 from flask import request, jsonify, Response
 from telegram import (
     Bot,
     Update,
+    ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     WebAppInfo,
     MenuButtonWebApp,
     ReplyParameters,
     ReactionTypeEmoji,
+    ReactionTypeCustomEmoji,
 )
 from telegram.ext import ContextTypes
 from telegram.error import TelegramError
 
+try:
+    from telegram.constants import ReactionEmoji
+    ALL_STANDARD_REACTIONS = [e.value for e in ReactionEmoji]
+except ImportError:
+    ALL_STANDARD_REACTIONS = [
+        "👍", "👎", "❤️", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱",
+        "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
+        "🥱", "🥴", "😍", "🐳", "❤️‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
+        "🍌", "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
+        "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨",
+        "🤝", "✍️", "🤗", "🫡", "🎅", "🎄", "☃️", "💅", "🤪", "🗿",
+        "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂️",
+        "🤷", "🤷‍♀️", "😡",
+    ]
+
 import database as db
-from config import TOKEN, ADMIN_USER_IDS, WEBHOOK_URL
+from config import TOKEN, ADMIN_USER_IDS, WEBHOOK_URL, CHANNEL_DATA
+from modules.admin.audit import log_action, get_audit_logs
+from modules.admin.ai_assistant import _calculate_trust_score
 
 logger = logging.getLogger(__name__)
+
+# ==============================================================================
+# EASY CUSTOMIZATION: SETTINGS SCHEMA
+# Add, remove, or reorder group settings here. The Mini App UI builds itself
+# automatically from this list. Supported types: bool, select, int, textarea.
+# ==============================================================================
+SETTINGS_SCHEMA = [
+    {
+        "section": "Moderation & Anti-Spam",
+        "fields": [
+            {"key": "strict_mode", "label": "Strict New-User Mode", "desc": "Stricter checks on a user's first messages", "type": "bool"},
+            {"key": "ml_mode", "label": "ML Spam Filter", "desc": "Use machine learning spam classifier", "type": "bool"},
+            {"key": "raid_protection", "label": "Raid Protection", "desc": "Auto-lockdown during mass joins", "type": "bool"},
+            {"key": "media_flood_protection", "label": "Media Flood Protection", "desc": "Block rapid media/sticker spam", "type": "bool"},
+            {"key": "username_required", "label": "Require @Username", "desc": "Warn users without a public username", "type": "bool"},
+            {"key": "auto_reaction", "label": "Auto-Reactions", "desc": "React to admin & channel posts", "type": "bool"},
+            {"key": "link_mode", "label": "Link Filtering", "type": "select", "options": ["normal", "strict", "allow"]},
+            {"key": "spam_action", "label": "Default Spam Action", "type": "select", "options": ["warn", "mute", "delete"]},
+            {"key": "flood_threshold", "label": "Flood Msg Count", "type": "int", "min": 2, "max": 20},
+            {"key": "flood_interval", "label": "Flood Window (sec)", "type": "int", "min": 2, "max": 60},
+            {"key": "raid_threshold", "label": "Raid Join Count", "type": "int", "min": 3, "max": 100},
+            {"key": "raid_window", "label": "Raid Window (sec)", "type": "int", "min": 10, "max": 300},
+        ],
+    },
+    {
+        "section": "Welcome & Leave",
+        "fields": [
+            {"key": "welcome_enabled", "label": "Welcome Messages", "type": "bool"},
+            {"key": "welcome_message", "label": "Welcome Template", "desc": "Placeholders: {first}, {username}, {group}", "type": "textarea"},
+            {"key": "welcome_auto_delete", "label": "Welcome Auto-Delete (sec)", "desc": "0 = never delete", "type": "int", "min": 0, "max": 3600},
+            {"key": "leave_enabled", "label": "Leave Messages", "type": "bool"},
+            {"key": "leave_message", "label": "Leave Template", "desc": "Placeholders: {first}, {username}, {group}", "type": "textarea"},
+            {"key": "leave_auto_delete", "label": "Leave Auto-Delete (sec)", "desc": "0 = never delete", "type": "int", "min": 0, "max": 3600},
+        ],
+    },
+    {
+        "section": "Community (XP & Reputation)",
+        "fields": [
+            {"key": "xp_enabled", "label": "XP & Leveling System", "type": "bool"},
+            {"key": "xp_notifications", "label": "Level-Up & Badge Alerts", "type": "bool"},
+            {"key": "reputation_enabled", "label": "Reputation (+rep / thanks)", "type": "bool"},
+            {"key": "xp_per_message", "label": "XP per Message", "type": "int", "min": 1, "max": 50},
+            {"key": "xp_cooldown", "label": "XP Cooldown (sec)", "type": "int", "min": 5, "max": 600},
+        ],
+    },
+]
 
 
 def _get_miniapp_url() -> str | None:
@@ -34,7 +100,11 @@ def _get_miniapp_url() -> str | None:
 
 def verify_admin_init_data(init_data: str) -> dict | None:
     """Validates Telegram WebApp initData HMAC-SHA256 signature and checks ADMIN_USER_IDS."""
-    if not init_data or not TOKEN or not ADMIN_USER_IDS:
+    if not init_data:
+        logger.warning("Mini App auth failed: empty initData")
+        return None
+    if not TOKEN or not ADMIN_USER_IDS:
+        logger.warning("Mini App auth failed: TOKEN or ADMIN_IDS is empty")
         return None
     try:
         parsed = dict(parse_qsl(init_data, keep_blank_values=True))
@@ -43,7 +113,7 @@ def verify_admin_init_data(init_data: str) -> dict | None:
             return None
 
         auth_date = int(parsed.get("auth_date", "0"))
-        if abs(time.time() - auth_date) > 86400:  # 24-hour window
+        if abs(time.time() - auth_date) > 86400:
             return None
 
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
@@ -65,29 +135,22 @@ def verify_admin_init_data(init_data: str) -> dict | None:
 
 
 async def setup_admin_menu_buttons(bot: Bot):
-    """
-    Sets a permanent 'Inbox' WebApp menu button ONLY in private chats with ADMIN_USER_IDS.
-    Regular users never see this button.
-    """
+    """Sets a permanent 'Admin' WebApp menu button ONLY in private chats with ADMIN_USER_IDS."""
     miniapp_url = _get_miniapp_url()
     if not miniapp_url or not ADMIN_USER_IDS:
         return
 
-    menu_btn = MenuButtonWebApp(text="Inbox", web_app=WebAppInfo(url=miniapp_url))
+    menu_btn = MenuButtonWebApp(text="Admin", web_app=WebAppInfo(url=miniapp_url))
     for admin_id in ADMIN_USER_IDS:
         try:
             await bot.set_chat_menu_button(chat_id=admin_id, menu_button=menu_btn)
-            logger.info("Set private Inbox menu button for admin %s.", admin_id)
+            logger.info("Set private Admin menu button for admin %s.", admin_id)
         except TelegramError as e:
-            logger.warning(
-                "Could not set menu button for admin %s (send /start to the bot first): %s",
-                admin_id,
-                e,
-            )
+            logger.warning("Could not set menu button for admin %s: %s", admin_id, e)
 
 
 async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Backup /inbox command in private chat for ADMIN_USER_IDS only."""
+    """Opens the Admin Mini App from private chat (ADMIN_USER_IDS only)."""
     user = update.effective_user
     if not user or user.id not in ADMIN_USER_IDS:
         return
@@ -100,34 +163,44 @@ async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.set_chat_menu_button(
             chat_id=user.id,
-            menu_button=MenuButtonWebApp(text="Inbox", web_app=WebAppInfo(url=miniapp_url)),
+            menu_button=MenuButtonWebApp(text="Admin", web_app=WebAppInfo(url=miniapp_url)),
         )
     except TelegramError:
         pass
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 Open Group Inbox", web_app=WebAppInfo(url=miniapp_url))]
+        [InlineKeyboardButton("⚡ Open Admin Control Center", web_app=WebAppInfo(url=miniapp_url))]
     ])
     await update.message.reply_text(
-        "Tap below (or use the permanent **Inbox** button next to your text bar):",
+        "Tap below (or use the permanent **Admin** button next to your text bar):",
         reply_markup=keyboard,
         parse_mode="Markdown",
     )
 
 
-def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEventLoop):
-    """Attaches the Mini App page and authenticated JSON API endpoints to Flask."""
+async def _execute_scheduled_post(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    try:
+        await context.bot.send_message(chat_id=job.chat_id, text=job.data)
+    except Exception as e:
+        logger.error("Scheduled announcement failed for %s: %s", job.chat_id, e)
 
-    def run_async(coro):
-        return asyncio.run_coroutine_threadsafe(coro, main_loop).result(timeout=15)
+
+def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEventLoop):
+    """Attaches the Mini App page and all authenticated JSON API endpoints to Flask."""
+    reactions_cache: dict[int, tuple[float, dict]] = {}
+
+    def run_async(coro, timeout=20):
+        return asyncio.run_coroutine_threadsafe(coro, main_loop).result(timeout=timeout)
 
     def require_admin():
-        init_data = request.headers.get("X-Telegram-Init-Data", "")
-        return verify_admin_init_data(init_data)
+        return verify_admin_init_data(request.headers.get("X-Telegram-Init-Data", ""))
 
     @flask_app.route("/miniapp", methods=["GET"])
     def serve_miniapp():
         return Response(MINIAPP_HTML, mimetype="text/html")
+
+    # ================= GROUPS & REACTIONS =================
 
     @flask_app.route("/api/groups", methods=["GET"])
     def api_groups():
@@ -142,7 +215,42 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             }
             for r in rows
         ]
-        return jsonify({"groups": groups})
+        channels = [
+            {"chat_id": cid, "chat_title": f"Channel: @{url.rstrip('/').split('/')[-1]}"}
+            for cid, url in CHANNEL_DATA.items()
+        ]
+        return jsonify({"groups": groups, "channels": channels})
+
+    @flask_app.route("/api/reactions", methods=["GET"])
+    def api_reactions():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+        try:
+            chat_id = int(request.args.get("chat_id", ""))
+        except ValueError:
+            return jsonify({"error": "Invalid chat_id"}), 400
+
+        force = request.args.get("refresh") == "1"
+        cached = reactions_cache.get(chat_id)
+        if not force and cached and (time.time() - cached[0] < 300):
+            return jsonify(cached[1])
+
+        async def _fetch():
+            chat_info = await ptb_app.bot.get_chat(chat_id)
+            avail = getattr(chat_info, "available_reactions", None)
+            if avail is None:
+                return {"mode": "all", "emojis": ALL_STANDARD_REACTIONS}
+            emojis = [r.emoji for r in avail if isinstance(r, ReactionTypeEmoji)]
+            return {"mode": "none" if not emojis else "restricted", "emojis": emojis}
+
+        try:
+            payload = run_async(_fetch())
+            reactions_cache[chat_id] = (time.time(), payload)
+            return jsonify(payload)
+        except TelegramError:
+            return jsonify({"mode": "all", "emojis": ALL_STANDARD_REACTIONS})
+
+    # ================= INBOX MESSAGES =================
 
     @flask_app.route("/api/messages", methods=["GET"])
     def api_messages():
@@ -189,13 +297,12 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             kwargs = {"chat_id": int(chat_id), "text": text}
             if reply_to_msg_id:
                 kwargs["reply_parameters"] = ReplyParameters(
-                    message_id=int(reply_to_msg_id),
-                    allow_sending_without_reply=True,
+                    message_id=int(reply_to_msg_id), allow_sending_without_reply=True
                 )
             sent = await ptb_app.bot.send_message(**kwargs)
             await db.save_group_message(
                 chat_id=int(chat_id),
-                chat_title=chat_title,
+                chat_title=chat_title or str(chat_id),
                 msg_id=sent.message_id,
                 user_id=ptb_app.bot.id,
                 sender_name="Bot (You)",
@@ -208,29 +315,22 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             return sent.message_id
 
         try:
-            sent_id = run_async(_send())
-            return jsonify({"ok": True, "msg_id": sent_id})
+            return jsonify({"ok": True, "msg_id": run_async(_send())})
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
-        except Exception as e:
-            logger.error("Mini App reply error: %s", e)
-            return jsonify({"error": "Failed to send message"}), 500
 
     @flask_app.route("/api/edit", methods=["POST"])
     def api_edit():
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
         data = request.get_json(silent=True) or {}
-        chat_id = data.get("chat_id")
-        msg_id = data.get("msg_id")
+        chat_id, msg_id = data.get("chat_id"), data.get("msg_id")
         new_text = (data.get("text") or "").strip()
         if not chat_id or not msg_id or not new_text:
             return jsonify({"error": "Missing parameters"}), 400
 
         async def _edit():
-            await ptb_app.bot.edit_message_text(
-                chat_id=int(chat_id), message_id=int(msg_id), text=new_text
-            )
+            await ptb_app.bot.edit_message_text(chat_id=int(chat_id), message_id=int(msg_id), text=new_text)
             await db.update_logged_message_text(int(chat_id), int(msg_id), new_text)
 
         try:
@@ -244,20 +344,21 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
         data = request.get_json(silent=True) or {}
-        chat_id = data.get("chat_id")
-        msg_id = data.get("msg_id")
-        emoji = data.get("emoji", "👍")
+        chat_id, msg_id = data.get("chat_id"), data.get("msg_id")
+        emoji = data.get("emoji")
+        custom_emoji_id = data.get("custom_emoji_id")
         if not chat_id or not msg_id:
             return jsonify({"error": "Missing parameters"}), 400
 
+        if custom_emoji_id:
+            payload = [ReactionTypeCustomEmoji(custom_emoji_id=str(custom_emoji_id))]
+        elif emoji:
+            payload = [ReactionTypeEmoji(emoji=str(emoji))]
+        else:
+            payload = []
+
         try:
-            run_async(
-                ptb_app.bot.set_message_reaction(
-                    chat_id=int(chat_id),
-                    message_id=int(msg_id),
-                    reaction=[ReactionTypeEmoji(emoji=emoji)],
-                )
-            )
+            run_async(ptb_app.bot.set_message_reaction(chat_id=int(chat_id), message_id=int(msg_id), reaction=payload))
             return jsonify({"ok": True})
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
@@ -267,11 +368,9 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
         data = request.get_json(silent=True) or {}
-        chat_id = data.get("chat_id")
-        msg_id = data.get("msg_id")
+        chat_id, msg_id = data.get("chat_id"), data.get("msg_id")
         if not chat_id or not msg_id:
             return jsonify({"error": "Missing parameters"}), 400
-
         try:
             run_async(ptb_app.bot.pin_chat_message(chat_id=int(chat_id), message_id=int(msg_id)))
             return jsonify({"ok": True})
@@ -283,8 +382,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
         data = request.get_json(silent=True) or {}
-        chat_id = data.get("chat_id")
-        msg_id = data.get("msg_id")
+        chat_id, msg_id = data.get("chat_id"), data.get("msg_id")
         if not chat_id or not msg_id:
             return jsonify({"error": "Missing parameters"}), 400
 
@@ -298,134 +396,691 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
 
+    # ================= USER MODERATION & AI PROFILE =================
 
-MINIAPP_HTML = """<!DOCTYPE html>
+    @flask_app.route("/api/user_info", methods=["GET"])
+    def api_user_info():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+        try:
+            chat_id = int(request.args.get("chat_id", ""))
+            user_id = int(request.args.get("user_id", ""))
+        except ValueError:
+            return jsonify({"error": "Invalid parameters"}), 400
+
+        async def _info():
+            data = await db.get_user_analysis_data(chat_id, user_id)
+            score = _calculate_trust_score(data) if data else 50
+            return {
+                "user_id": user_id,
+                "trust_score": score,
+                "level": data.get("level", 1),
+                "xp": data.get("xp", 0),
+                "total_messages": data.get("total_messages", 0),
+                "messages_24h": data.get("messages_24h", 0),
+                "rep_points": data.get("rep_points", 0),
+                "warn_count": data.get("warn_count", 0),
+                "total_warnings_ever": data.get("total_warnings_ever", 0),
+                "is_trusted": bool(data.get("is_trusted", False)),
+                "recent_warnings": [
+                    {
+                        "reason": w.get("reason") or "No reason",
+                        "action": w.get("action_taken") or "warn",
+                        "date": w["created_at"].strftime("%d %b %H:%M") if w.get("created_at") else "",
+                    }
+                    for w in data.get("recent_warnings", [])
+                ],
+            }
+
+        try:
+            return jsonify(run_async(_info()))
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @flask_app.route("/api/moderate", methods=["POST"])
+    def api_moderate():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+        data = request.get_json(silent=True) or {}
+        chat_id = data.get("chat_id")
+        user_id = data.get("user_id")
+        action = data.get("action")
+        reason = (data.get("reason") or "Admin action via Mini App").strip()
+        if not chat_id or not user_id or not action:
+            return jsonify({"error": "Missing parameters"}), 400
+
+        actor_id = int(admin["id"])
+        cid, uid = int(chat_id), int(user_id)
+
+        async def _mod():
+            if action == "warn":
+                count, _ = await db.add_warning_async(cid, uid)
+                await db.add_warning_history_async(cid, uid, warned_by=actor_id, reason=reason, action_taken="warn")
+                await log_action(cid, actor_id, uid, "warn", reason=reason, metadata={"warn_count": count})
+                if count >= 3:
+                    until = datetime.now() + timedelta(hours=24)
+                    await ptb_app.bot.restrict_chat_member(cid, uid, ChatPermissions(can_send_messages=False), until_date=until)
+                    return f"Warned ({count}/3) & muted 24h"
+                return f"Warned ({count}/3)"
+            elif action == "mute":
+                until = datetime.now() + timedelta(hours=24)
+                await ptb_app.bot.restrict_chat_member(cid, uid, ChatPermissions(can_send_messages=False), until_date=until)
+                await log_action(cid, actor_id, uid, "mute", reason=reason, metadata={"duration": 24})
+                return "Muted for 24h"
+            elif action == "ban":
+                await ptb_app.bot.ban_chat_member(cid, uid)
+                await db.clear_warning_async(cid, uid)
+                await log_action(cid, actor_id, uid, "ban", reason=reason)
+                return "User banned"
+            elif action == "trust":
+                pool = await db.get_pool()
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "INSERT INTO trusted_users (chat_id, user_id, trusted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                        cid, uid, actor_id,
+                    )
+                await log_action(cid, actor_id, uid, "trust_user")
+                return "Marked as Trusted"
+            elif action == "untrust":
+                await db.remove_trusted_user(cid, uid)
+                await log_action(cid, actor_id, uid, "untrust_user")
+                return "Removed from Trusted"
+            elif action == "clear_warns":
+                await db.clear_warning_async(cid, uid)
+                await log_action(cid, actor_id, uid, "clear_warnings")
+                return "Warnings cleared"
+            raise ValueError("Unknown action")
+
+        try:
+            msg = run_async(_mod())
+            return jsonify({"ok": True, "message": msg})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    # ================= GROUP SETTINGS (SCHEMA-DRIVEN) =================
+
+    @flask_app.route("/api/settings", methods=["GET", "POST"])
+    def api_settings():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            try:
+                chat_id = int(request.args.get("chat_id", ""))
+            except ValueError:
+                return jsonify({"error": "Invalid chat_id"}), 400
+            values = run_async(db.get_chat_settings(chat_id))
+            return jsonify({"schema": SETTINGS_SCHEMA, "values": values})
+
+        data = request.get_json(silent=True) or {}
+        chat_id = data.get("chat_id")
+        key = data.get("key")
+        value = data.get("value")
+        if not chat_id or not key:
+            return jsonify({"error": "Missing chat_id or key"}), 400
+
+        async def _save():
+            await db.set_chat_setting(int(chat_id), key, value)
+            await log_action(int(chat_id), int(admin["id"]), None, "config_change", metadata={"setting": key, "value": value})
+
+        try:
+            run_async(_save())
+            return jsonify({"ok": True})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    # ================= TOOLS: SCHEDULER, RSS, BROADCAST =================
+
+    @flask_app.route("/api/announcements", methods=["GET", "POST", "DELETE"])
+    def api_announcements():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            rows = run_async(db.get_all_announcements())
+            items = [
+                {
+                    "id": r["id"],
+                    "chat_id": r["chat_id"],
+                    "type": r["type"],
+                    "time_val": r["time_val"],
+                    "text": r["text"],
+                }
+                for r in rows
+            ]
+            return jsonify({"announcements": items})
+
+        if request.method == "DELETE":
+            ann_id = request.args.get("id")
+            if not ann_id or not ann_id.isdigit():
+                return jsonify({"error": "Invalid id"}), 400
+            aid = int(ann_id)
+
+            async def _rm():
+                await db.remove_announcement(aid)
+                for job in ptb_app.job_queue.get_jobs_by_name(f"ann_{aid}"):
+                    job.schedule_removal()
+
+            run_async(_rm())
+            return jsonify({"ok": True})
+
+        data = request.get_json(silent=True) or {}
+        chat_id = data.get("chat_id")
+        sub_cmd = (data.get("type") or "").lower()
+        time_val = (data.get("time_val") or "").strip()
+        text = (data.get("text") or "").strip()
+        if not chat_id or sub_cmd not in ("daily", "every", "once") or not time_val or not text:
+            return jsonify({"error": "Fill all fields (daily HH:MM, or every/once like 1h / 30m)"}), 400
+
+        async def _add():
+            cid = int(chat_id)
+            ann_id = await db.add_announcement(cid, text, sub_cmd, time_val)
+            if sub_cmd == "daily":
+                h, m = map(int, time_val.split(":"))
+                ptb_app.job_queue.run_daily(_execute_scheduled_post, dt_time(hour=h, minute=m), chat_id=cid, data=text, name=f"ann_{ann_id}")
+            else:
+                unit = time_val[-1].lower()
+                val = int(time_val[:-1])
+                secs = val * 60 if unit == "m" else val * 3600
+                if sub_cmd == "every":
+                    ptb_app.job_queue.run_repeating(_execute_scheduled_post, interval=secs, first=10, chat_id=cid, data=text, name=f"ann_{ann_id}")
+                else:
+                    ptb_app.job_queue.run_once(_execute_scheduled_post, when=secs, chat_id=cid, data=text, name=f"ann_{ann_id}")
+            return ann_id
+
+        try:
+            return jsonify({"ok": True, "id": run_async(_add())})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    @flask_app.route("/api/rss", methods=["GET", "POST", "DELETE"])
+    def api_rss():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            chat_id = request.args.get("chat_id")
+            rows = run_async(db.get_rss_feeds())
+            feeds = [
+                {"id": r["id"], "feed_url": r["feed_url"], "target_chat_id": r["target_chat_id"]}
+                for r in rows
+                if not chat_id or str(r["target_chat_id"]) == str(chat_id)
+            ]
+            return jsonify({"feeds": feeds})
+
+        data = request.get_json(silent=True) or {}
+        url = (data.get("feed_url") or "").strip()
+        chat_id = data.get("chat_id")
+        if not url or not chat_id:
+            return jsonify({"error": "Missing feed_url or chat_id"}), 400
+
+        if request.method == "DELETE":
+            run_async(db.remove_rss_feed(url, int(chat_id)))
+            return jsonify({"ok": True})
+
+        run_async(db.add_rss_feed(url, int(chat_id)))
+        return jsonify({"ok": True})
+
+    @flask_app.route("/api/broadcast", methods=["POST"])
+    def api_broadcast():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+        data = request.get_json(silent=True) or {}
+        text = (data.get("text") or "").strip()
+        if not text:
+            return jsonify({"error": "Message text is required"}), 400
+
+        async def _send_all():
+            users = await db.get_all_bot_users()
+            sent, failed = 0, 0
+            for i, u in enumerate(users):
+                try:
+                    await ptb_app.bot.send_message(u["user_id"], text)
+                    sent += 1
+                except Exception:
+                    failed += 1
+                if (i + 1) % 25 == 0:
+                    await asyncio.sleep(1.0)
+            return {"total": len(users), "sent": sent, "failed": failed}
+
+        try:
+            return jsonify(run_async(_send_all(), timeout=120))
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    # ================= STATS, AUDIT LOGS & DOWNLOADS =================
+
+    @flask_app.route("/api/stats", methods=["GET"])
+    def api_stats():
+        if not require_admin():
+            return jsonify({"error": "Unauthorized"}), 403
+        try:
+            chat_id = int(request.args.get("chat_id", ""))
+            days = max(1, min(90, int(request.args.get("days", "7"))))
+        except ValueError:
+            return jsonify({"error": "Invalid parameters"}), 400
+
+        async def _stats():
+            analytics = await db.get_group_analytics_async(chat_id, days)
+            logs = await get_audit_logs(chat_id, limit=15)
+            dl_total = await db.get_total_downloads()
+            dl_rows = await db.get_download_stats()
+            return {
+                "analytics": analytics,
+                "audit_logs": [
+                    {
+                        "time": r["timestamp"].strftime("%d %b %H:%M") if r.get("timestamp") else "",
+                        "action": (r.get("action") or "").upper(),
+                        "actor": r.get("actor_id") or "Auto",
+                        "target": r.get("target_id") or "-",
+                        "reason": r.get("reason") or "",
+                    }
+                    for r in logs
+                ],
+                "downloads": {
+                    "total": dl_total,
+                    "items": [
+                        {
+                            "name": r["name"],
+                            "version": r["version"],
+                            "count": r["download_count"],
+                            "latest": bool(r["is_latest"]),
+                        }
+                        for r in dl_rows[:12]
+                    ],
+                },
+            }
+
+        try:
+            return jsonify(run_async(_stats()))
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+
+MINIAPP_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>Group Inbox</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Admin Control Center</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
     --bg: var(--tg-theme-bg-color, #ffffff);
-    --sec-bg: var(--tg-theme-secondary-bg-color, #f4f4f5);
-    --text: var(--tg-theme-text-color, #18181b);
-    --hint: var(--tg-theme-hint-color, #71717a);
-    --btn: var(--tg-theme-button-color, #2563eb);
-    --btn-text: var(--tg-theme-button-text-color, #ffffff);
-    --border: rgba(128, 128, 128, 0.22);
+    --sec-bg: var(--tg-theme-secondary-bg-color, #f3f4f6);
+    --card: var(--tg-theme-section-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #111827);
+    --hint: var(--tg-theme-hint-color, #6b7280);
+    --accent: var(--tg-theme-button-color, #2563eb);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --danger: var(--tg-theme-destructive-text-color, #dc2626);
+    --border: color-mix(in srgb, var(--text) 10%, transparent);
+    --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+    --radius-lg: 16px;
+    --radius-md: 12px;
+    --radius-pill: 999px;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+  html, body {
+    height: 100%;
+    height: 100dvh;
+    background: var(--sec-bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    overflow: hidden;
+  }
+
   body { display: flex; flex-direction: column; }
 
+  /* ===== Header ===== */
   header {
     display: flex; align-items: center; gap: 8px;
-    padding: 10px 12px; background: var(--sec-bg); border-bottom: 1px solid var(--border);
+    padding: 10px 12px; background: var(--card); border-bottom: 1px solid var(--border);
+    z-index: 10;
   }
-  select {
-    flex: 1; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--bg); color: var(--text); font-size: 14px; font-weight: 600;
+  .select-wrap { position: relative; flex: 1; display: flex; align-items: center; }
+  .status-dot { position: absolute; left: 12px; width: 8px; height: 8px; border-radius: 50%; background: #22c55e; pointer-events: none; }
+  select.group-select {
+    width: 100%; appearance: none; -webkit-appearance: none;
+    padding: 9px 32px 9px 28px; border-radius: var(--radius-pill);
+    border: 1px solid var(--border); background: var(--sec-bg); color: var(--text);
+    font-size: 14px; font-weight: 600; outline: none; cursor: pointer;
   }
+  .select-chevron { position: absolute; right: 11px; pointer-events: none; color: var(--hint); display: flex; }
+
   .icon-btn {
-    padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--bg); color: var(--text); font-size: 14px; cursor: pointer;
+    width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--border);
+    background: var(--sec-bg); color: var(--text); display: inline-flex;
+    align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
   }
+  .icon-btn:active { transform: scale(0.93); }
+  .icon-btn.spinning svg { animation: spin 0.7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
 
+  /* ===== Toast ===== */
+  #toast {
+    position: fixed; top: 62px; left: 50%; transform: translate(-50%, -12px);
+    background: var(--text); color: var(--bg); padding: 7px 14px; border-radius: var(--radius-pill);
+    font-size: 13px; font-weight: 500; opacity: 0; pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s; z-index: 60; max-width: 88vw;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #toast.show { opacity: 0.95; transform: translate(-50%, 0); }
+  #toast.error { background: var(--danger); color: #fff; }
+
+  /* ===== Tab Panels ===== */
+  .tab-panel { display: none; flex: 1; flex-direction: column; overflow: hidden; min-height: 0; }
+  .tab-panel.active { display: flex; }
+  .scroll-panel { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+
+  /* ===== Cards & Forms ===== */
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--hint); }
+  .field-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 0; border-top: 1px solid var(--border);
+  }
+  .field-row:first-of-type { border-top: none; padding-top: 2px; }
+  .field-row.col { flex-direction: column; align-items: stretch; gap: 6px; }
+  .field-label { font-size: 14px; font-weight: 600; }
+  .field-desc { font-size: 12px; color: var(--hint); margin-top: 2px; }
+
+  /* Toggle Switch */
+  .switch { position: relative; width: 44px; height: 26px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: var(--border); border-radius: var(--radius-pill);
+    cursor: pointer; transition: background 0.2s;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 20px; height: 20px; left: 3px; top: 3px;
+    background: #fff; border-radius: 50%; transition: transform 0.2s; box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+
+  input[type="text"], input[type="number"], select.ctrl, textarea.ctrl {
+    padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--sec-bg); color: var(--text); font-size: 14px; font-family: inherit; outline: none;
+  }
+  input[type="number"].ctrl { width: 84px; text-align: center; }
+  textarea.ctrl { width: 100%; min-height: 68px; resize: vertical; }
+
+  .btn {
+    padding: 9px 14px; border-radius: var(--radius-pill); border: none;
+    background: var(--accent); color: var(--accent-text); font-size: 13.5px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .btn:disabled { opacity: 0.45; }
+  .btn.sec { background: var(--sec-bg); color: var(--text); border: 1px solid var(--border); }
+  .btn.danger { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+
+  /* ===== Inbox ===== */
   #messages {
-    flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 9px;
   }
-  .empty { text-align: center; color: var(--hint); margin-top: 48px; font-size: 14px; line-height: 1.5; padding: 0 20px; }
+  .empty { margin: auto; text-align: center; color: var(--hint); font-size: 14px; line-height: 1.5; padding: 24px; max-width: 290px; }
+  .empty strong { display: block; color: var(--text); margin-bottom: 4px; }
 
-  .msg {
-    max-width: 88%; padding: 9px 12px; border-radius: 14px;
-    background: var(--sec-bg); cursor: pointer; border: 2px solid transparent;
-    transition: border-color 0.12s;
+  .msg-row { display: flex; align-items: flex-end; gap: 8px; }
+  .msg-row.bot { justify-content: flex-end; }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center;
+    justify-content: center; font-size: 12px; font-weight: 700; color: #fff; flex-shrink: 0;
   }
-  .msg.bot { align-self: flex-end; background: var(--btn); color: var(--btn-text); }
-  .msg.selected { border-color: var(--btn); }
+  .msg {
+    max-width: min(84%, 520px); padding: 9px 12px; border-radius: 16px 16px 16px 6px;
+    background: var(--card); border: 1.5px solid var(--border); cursor: pointer;
+  }
+  .msg.bot { border-radius: 16px 16px 6px 16px; background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  .msg.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
   .msg.bot.selected { border-color: var(--text); }
 
-  .meta { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--hint); margin-bottom: 3px; }
-  .msg.bot .meta { color: rgba(255, 255, 255, 0.78); }
-  .sender { font-weight: 600; color: var(--text); }
-  .msg.bot .sender { color: var(--btn-text); }
-
+  .meta { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 3px; font-size: 12px; }
+  .sender { font-weight: 600; color: var(--accent); }
+  .msg.bot .sender { color: var(--accent-text); }
+  .time { color: var(--hint); font-size: 11px; }
+  .msg.bot .time { color: rgba(255,255,255,0.78); }
   .reply-quote {
-    font-size: 12px; padding: 4px 8px; margin-bottom: 5px; border-radius: 6px;
-    border-left: 3px solid var(--btn); background: rgba(128, 128, 128, 0.12);
-    color: var(--hint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-size: 12px; padding: 4px 8px; margin-bottom: 5px; border-radius: 8px;
+    border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--hint);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .msg.bot .reply-quote {
-    border-left-color: rgba(255, 255, 255, 0.8);
-    background: rgba(255, 255, 255, 0.16);
-    color: rgba(255, 255, 255, 0.9);
-  }
+  .msg.bot .reply-quote { border-left-color: #fff; background: rgba(255,255,255,0.16); color: #fff; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: var(--radius-pill); background: var(--sec-bg); color: var(--hint); margin-bottom: 4px; }
+  .body { font-size: 14px; line-height: 1.44; white-space: pre-wrap; word-break: break-word; }
 
-  .badge {
-    display: inline-block; font-size: 11px; padding: 2px 6px;
-    border-radius: 6px; background: var(--border); margin-bottom: 4px;
-  }
-  .body { font-size: 14px; line-height: 1.42; white-space: pre-wrap; word-break: break-word; }
-
+  /* Action Bar */
   #actionBar {
-    display: none; flex-direction: column; gap: 6px;
-    padding: 8px 12px; background: var(--sec-bg); border-top: 1px solid var(--border); font-size: 13px;
+    display: none; flex-direction: column; gap: 8px; padding: 10px 12px;
+    background: var(--card); border-top: 1px solid var(--border);
   }
   #actionBar.show { display: flex; }
   .bar-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .reply-preview { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  .reply-ind { flex: 1; min-width: 0; padding-left: 8px; border-left: 3px solid var(--accent); }
+  .reply-lbl { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--accent); }
+  .reply-prev { font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+  .emoji-row { display: flex; align-items: center; gap: 6px; }
+  #emojiStrip { display: flex; gap: 4px; overflow-x: auto; flex: 1; scrollbar-width: none; }
+  #emojiStrip::-webkit-scrollbar { display: none; }
+  .emoji-btn {
+    min-width: 34px; height: 34px; border-radius: 50%; border: none;
+    background: var(--sec-bg); font-size: 18px; cursor: pointer; flex-shrink: 0;
+  }
+  .emoji-btn.clear-btn { font-size: 11.5px; font-weight: 600; color: var(--hint); padding: 0 10px; border-radius: var(--radius-pill); }
+  #emojiDrawer {
+    display: none; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 6px;
+    max-height: 150px; overflow-y: auto; padding: 8px; border-radius: 12px; background: var(--sec-bg);
+  }
+  #emojiDrawer.open { display: grid; }
+
   .quick-actions { display: flex; gap: 6px; flex-wrap: wrap; }
   .qa-btn {
-    border: 1px solid var(--border); background: var(--bg); color: var(--text);
-    border-radius: 8px; padding: 5px 9px; font-size: 13px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--sec-bg); color: var(--text);
+    border-radius: var(--radius-pill); padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
-  .qa-btn.danger { color: #dc2626; }
+  .qa-btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
 
-  footer {
-    display: flex; gap: 8px; padding: 10px 12px; background: var(--bg); border-top: 1px solid var(--border);
+  /* Composer */
+  .composer {
+    display: flex; align-items: flex-end; gap: 8px; padding: 8px 12px;
+    background: var(--card); border-top: 1px solid var(--border);
   }
-  textarea {
-    flex: 1; resize: none; height: 42px; max-height: 120px; padding: 10px 12px;
-    border-radius: 12px; border: 1px solid var(--border); background: var(--sec-bg);
-    color: var(--text); font-size: 14px; outline: none;
+  #replyInput {
+    flex: 1; resize: none; min-height: 38px; max-height: 110px; padding: 9px 13px;
+    border-radius: 20px; border: 1px solid var(--border); background: var(--sec-bg);
+    color: var(--text); font-size: 14px; font-family: inherit; outline: none;
   }
-  #sendBtn {
-    padding: 0 16px; border-radius: 12px; border: none;
-    background: var(--btn); color: var(--btn-text); font-weight: 600; font-size: 14px; cursor: pointer;
+
+  /* ===== Stats Grid ===== */
+  .stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .stat-box { background: var(--sec-bg); padding: 12px; border-radius: var(--radius-md); }
+  .stat-val { font-size: 22px; font-weight: 700; }
+  .stat-lbl { font-size: 12px; color: var(--hint); margin-top: 2px; }
+  .list-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px;
   }
-  #sendBtn:disabled { opacity: 0.5; }
+  .list-item:first-of-type { border-top: none; }
+
+  /* ===== User Modal ===== */
+  #userModal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: none;
+    align-items: flex-end; justify-content: center; z-index: 50;
+  }
+  #userModal.open { display: flex; }
+  .modal-sheet {
+    width: 100%; max-width: 540px; max-height: 80dvh; overflow-y: auto;
+    background: var(--card); border-radius: 20px 20px 0 0; padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+
+  /* ===== Bottom Navigation ===== */
+  nav.bottom-nav {
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    background: var(--card); border-top: 1px solid var(--border);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+  }
+  .nav-btn {
+    border: none; background: transparent; color: var(--hint);
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    font-size: 11px; font-weight: 600; padding: 4px 0; cursor: pointer;
+  }
+  .nav-btn.active { color: var(--accent); }
 </style>
 </head>
 <body>
   <header>
-    <select id="groupSelect"><option value="">Loading groups...</option></select>
-    <button class="icon-btn" id="refreshBtn" title="Refresh">↻</button>
+    <div class="select-wrap">
+      <span class="status-dot"></span>
+      <select id="groupSelect" class="group-select"><option value="">Loading groups...</option></select>
+      <span class="select-chevron">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
+      </span>
+    </div>
+    <button class="icon-btn" id="refreshBtn" title="Refresh">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </button>
   </header>
 
-  <main id="messages"><div class="empty">Loading messages...</div></main>
+  <div id="toast"></div>
 
-  <div id="actionBar">
-    <div class="bar-top">
-      <div class="reply-preview" id="replyPreview"></div>
-      <button class="qa-btn" onclick="clearSelection()">✕</button>
+  <!-- TAB 1: INBOX -->
+  <section id="tab-inbox" class="tab-panel active">
+    <main id="messages"><div class="empty"><strong>Loading inbox...</strong></div></main>
+
+    <div id="actionBar">
+      <div class="bar-top">
+        <div class="reply-ind">
+          <div class="reply-lbl" id="actionModeLabel">Selected</div>
+          <div class="reply-prev" id="replyPreview"></div>
+        </div>
+        <button class="icon-btn" style="width:30px;height:30px;" onclick="clearSelection()">✕</button>
+      </div>
+      <div class="emoji-row">
+        <div id="emojiStrip"></div>
+        <button class="icon-btn" id="moreEmojisBtn" style="width:34px;height:34px;display:none;" onclick="toggleEmojiDrawer()">😊</button>
+      </div>
+      <div id="emojiDrawer"></div>
+      <div class="quick-actions">
+        <button class="qa-btn" id="editBtn" style="display:none" onclick="startEditMode()">✏️ Edit</button>
+        <button class="qa-btn" onclick="quickPin()">📌 Pin</button>
+        <button class="qa-btn danger" onclick="quickDelete()">🗑 Delete</button>
+        <button class="qa-btn" id="userInfoBtn" style="display:none" onclick="openUserModal()">🧠 User / Mod</button>
+      </div>
     </div>
-    <div class="quick-actions">
-      <button class="qa-btn" onclick="quickReact('👍')">👍</button>
-      <button class="qa-btn" onclick="quickReact('🔥')">🔥</button>
-      <button class="qa-btn" onclick="quickReact('❤️')">❤️</button>
-      <button class="qa-btn" onclick="quickReact('😂')">😂</button>
-      <button class="qa-btn" id="editBtn" style="display:none" onclick="startEditMode()">✏️ Edit</button>
-      <button class="qa-btn" onclick="quickPin()">📌 Pin</button>
-      <button class="qa-btn danger" onclick="quickDelete()">🗑 Del</button>
+
+    <div class="composer">
+      <textarea id="replyInput" rows="1" placeholder="Message group as bot..."></textarea>
+      <button id="sendBtn" class="btn">Send</button>
+    </div>
+  </section>
+
+  <!-- TAB 2: SETTINGS -->
+  <section id="tab-settings" class="tab-panel">
+    <div id="settingsContainer" class="scroll-panel">
+      <div class="empty"><strong>Select a group</strong>Group settings will load here.</div>
+    </div>
+  </section>
+
+  <!-- TAB 3: TOOLS -->
+  <section id="tab-tools" class="tab-panel">
+    <div class="scroll-panel">
+      <div class="card">
+        <div class="card-title">Scheduled Announcements</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <select id="annTarget" class="ctrl" style="flex:1;min-width:140px;"></select>
+          <select id="annType" class="ctrl">
+            <option value="daily">Daily (HH:MM)</option>
+            <option value="every">Every (1h/30m)</option>
+            <option value="once">Once (1h/30m)</option>
+          </select>
+          <input id="annTime" type="text" class="ctrl" placeholder="14:00 or 1h" style="width:110px;" />
+        </div>
+        <textarea id="annText" class="ctrl" placeholder="Announcement message..."></textarea>
+        <button class="btn" onclick="addAnnouncement()">+ Schedule Post</button>
+        <div id="annList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">RSS Feeds (Selected Group)</div>
+        <div style="display:flex;gap:6px;">
+          <input id="rssUrl" type="text" class="ctrl" style="flex:1;" placeholder="https://example.com/feed.xml" />
+          <button class="btn" onclick="addRss()">Add</button>
+        </div>
+        <div id="rssList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Broadcast to Private Bot Users</div>
+        <textarea id="broadcastText" class="ctrl" placeholder="Message to send to all users who started the bot..."></textarea>
+        <button id="broadcastBtn" class="btn" onclick="sendBroadcast()">🚀 Send Broadcast</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: STATS -->
+  <section id="tab-stats" class="tab-panel">
+    <div class="scroll-panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div class="card-title">Group Analytics</div>
+          <select id="statsDays" class="ctrl" onchange="loadStats()">
+            <option value="1">Last 24h</option>
+            <option value="7" selected>Last 7 days</option>
+            <option value="30">Last 30 days</option>
+          </select>
+        </div>
+        <div id="analyticsGrid" class="stats-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Moderation Audit Log</div>
+        <div id="auditList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Template Downloads</div>
+        <div id="downloadsList"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- USER MODERATION MODAL -->
+  <div id="userModal" onclick="if(event.target===this) closeUserModal()">
+    <div class="modal-sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong id="modalUserTitle">User Profile</strong>
+        <button class="icon-btn" style="width:30px;height:30px;" onclick="closeUserModal()">✕</button>
+      </div>
+      <div id="modalUserBody" style="font-size:13.5px;line-height:1.5;">Loading...</div>
+      <div class="quick-actions" id="modalModActions">
+        <button class="qa-btn" onclick="modUser('warn')">⚠️ Warn</button>
+        <button class="qa-btn" onclick="modUser('mute')">🔇 Mute 24h</button>
+        <button class="qa-btn danger" onclick="modUser('ban')">🔨 Ban</button>
+        <button class="qa-btn" onclick="modUser('trust')">✅ Trust</button>
+        <button class="qa-btn" onclick="modUser('untrust')">❌ Untrust</button>
+        <button class="qa-btn" onclick="modUser('clear_warns')">🧹 Clear Warns</button>
+      </div>
     </div>
   </div>
 
-  <footer>
-    <textarea id="replyInput" placeholder="Tap a message to reply, or type to post..."></textarea>
-    <button id="sendBtn">Send</button>
-  </footer>
+  <!-- BOTTOM NAV -->
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="inbox" onclick="switchTab('inbox')">💬<span>Inbox</span></button>
+    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️<span>Settings</span></button>
+    <button class="nav-btn" data-tab="tools" onclick="switchTab('tools')">🛠<span>Tools</span></button>
+    <button class="nav-btn" data-tab="stats" onclick="switchTab('stats')">📊<span>Stats</span></button>
+  </nav>
 
 <script>
   const tg = window.Telegram.WebApp;
@@ -437,252 +1092,414 @@ MINIAPP_HTML = """<!DOCTYPE html>
     "X-Telegram-Init-Data": tg.initData || ""
   };
 
-  let groups = [];
-  let activeChatId = null;
-  let activeChatTitle = "";
-  let selectedMsg = null;
-  let editMode = false;
-  let lastRenderedSignature = "";
+  let groups = [], channels = [];
+  let activeChatId = null, activeChatTitle = "";
+  let activeTab = "inbox";
+  let selectedMsg = null, editMode = false;
+  let lastRenderedSig = "", allowedReactions = { mode: "all", emojis: [] };
+  let toastTimer = null;
 
-  const groupSelect = document.getElementById("groupSelect");
-  const messagesEl = document.getElementById("messages");
-  const actionBar = document.getElementById("actionBar");
-  const replyPreview = document.getElementById("replyPreview");
-  const editBtn = document.getElementById("editBtn");
-  const replyInput = document.getElementById("replyInput");
-  const sendBtn = document.getElementById("sendBtn");
+  const COLORS = ["#2563eb","#7c3aed","#0891b2","#059669","#d97706","#dc2626","#db2777","#4f46e5"];
+  const $ = id => document.getElementById(id);
 
-  function esc(str) {
-    return String(str || "").replace(/[&<>"']/g, c => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    }[c]));
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+  function showToast(msg, isErr = false) {
+    clearTimeout(toastTimer);
+    const t = $("toast");
+    t.textContent = msg;
+    t.className = isErr ? "show error" : "show";
+    toastTimer = setTimeout(() => { t.className = ""; }, 2400);
+  }
+  function avatarColor(seed) {
+    let h = 0;
+    for (const ch of String(seed || "U")) h = (h * 31 + ch.charCodeAt(0)) | 0;
+    return COLORS[Math.abs(h) % COLORS.length];
   }
 
-  function isNearBottom() {
-    return (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
+  function switchTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+    $(`tab-${tab}`).classList.add("active");
+    if (tab === "settings") loadSettings();
+    if (tab === "tools") loadTools();
+    if (tab === "stats") loadStats();
   }
 
+  // ===== GROUPS & REACTIONS =====
   async function loadGroups() {
     const res = await fetch("/api/groups", { headers });
     if (!res.ok) {
-      groupSelect.innerHTML = '<option value="">Restricted</option>';
-      messagesEl.innerHTML = '<div class="empty">Access restricted.<br/>Open inside Telegram as an authorized admin (ADMIN_IDS).</div>';
+      $("groupSelect").innerHTML = `<option value="">Restricted (${res.status})</option>`;
+      $("messages").innerHTML = `<div class="empty"><strong>Access Restricted</strong>Open inside Telegram as an authorized admin.</div>`;
       return;
     }
     const data = await res.json();
     groups = data.groups || [];
+    channels = data.channels || [];
+
+    const targets = [...groups, ...channels];
+    $("annTarget").innerHTML = targets.map(t => `<option value="${t.chat_id}">${esc(t.chat_title)}</option>`).join("");
+
     if (!groups.length) {
-      groupSelect.innerHTML = '<option value="">No groups logged yet</option>';
-      messagesEl.innerHTML = '<div class="empty">No group messages yet.<br/>Send a message in your group and tap ↻.</div>';
+      $("groupSelect").innerHTML = '<option value="">No groups logged yet</option>';
+      $("messages").innerHTML = '<div class="empty"><strong>No messages yet</strong>Send a message in a group where the bot is admin, then tap refresh.</div>';
       return;
     }
-    groupSelect.innerHTML = groups.map(g =>
-      `<option value="${g.chat_id}">${esc(g.chat_title)} (${g.msg_count})</option>`
-    ).join("");
+    $("groupSelect").innerHTML = groups.map(g => `<option value="${g.chat_id}">${esc(g.chat_title)} (${g.msg_count})</option>`).join("");
     activeChatId = groups[0].chat_id;
     activeChatTitle = groups[0].chat_title;
-    await loadMessages(true);
+    await Promise.all([loadMessages(true), loadAllowedReactions()]);
   }
 
-  async function loadMessages(forceScroll = false) {
+  async function loadAllowedReactions(force = false) {
     if (!activeChatId) return;
-    const shouldStick = forceScroll || isNearBottom();
-
-    const res = await fetch(`/api/messages?chat_id=${activeChatId}`, { headers });
+    const res = await fetch(`/api/reactions?chat_id=${activeChatId}${force ? "&refresh=1" : ""}`, { headers });
     if (!res.ok) return;
-    const data = await res.json();
-    const list = data.messages || [];
-
-    const sig = JSON.stringify(list.map(m => [m.msg_id, m.text])) + ":" + (selectedMsg ? selectedMsg.msg_id : "");
-    if (!forceScroll && sig === lastRenderedSignature) return;
-    lastRenderedSignature = sig;
-
-    if (!list.length) {
-      messagesEl.innerHTML = '<div class="empty">No messages yet.</div>';
+    allowedReactions = await res.json();
+    const list = allowedReactions.emojis || [];
+    $("emojiDrawer").classList.remove("open");
+    if (allowedReactions.mode === "none" || !list.length) {
+      $("emojiStrip").innerHTML = '<span style="font-size:12px;color:var(--hint)">Reactions disabled</span>';
+      $("moreEmojisBtn").style.display = "none";
       return;
     }
+    $("emojiStrip").innerHTML =
+      `<button class="emoji-btn clear-btn" onclick="quickReact('')">Clear</button>` +
+      list.slice(0, 12).map(e => `<button class="emoji-btn" onclick="quickReact('${esc(e)}')">${esc(e)}</button>`).join("");
+    if (list.length > 12) {
+      $("moreEmojisBtn").style.display = "inline-flex";
+      $("emojiDrawer").innerHTML = list.map(e => `<button class="emoji-btn" onclick="quickReact('${esc(e)}')">${esc(e)}</button>`).join("");
+    } else {
+      $("moreEmojisBtn").style.display = "none";
+    }
+  }
+  function toggleEmojiDrawer() { $("emojiDrawer").classList.toggle("open"); }
 
-    messagesEl.innerHTML = list.map(m => {
-      const sel = selectedMsg && selectedMsg.msg_id === m.msg_id ? " selected" : "";
-      const botCls = m.is_bot ? " bot" : "";
-      const quote = m.reply_to_preview ? `<div class="reply-quote">↪ ${esc(m.reply_to_preview)}</div>` : "";
-      const media = m.media_type ? `<div class="badge">[${esc(m.media_type)}]</div>` : "";
+  // ===== INBOX =====
+  async function loadMessages(forceScroll = false) {
+    if (!activeChatId) return;
+    const el = $("messages");
+    const stick = forceScroll || (el.scrollHeight - el.scrollTop - el.clientHeight < 90);
+    const res = await fetch(`/api/messages?chat_id=${activeChatId}`, { headers });
+    if (!res.ok) return;
+    const list = (await res.json()).messages || [];
+    const sig = JSON.stringify(list.map(m => [m.msg_id, m.text])) + ":" + (selectedMsg?.msg_id || "");
+    if (!forceScroll && sig === lastRenderedSig) return;
+    lastRenderedSig = sig;
+
+    if (!list.length) {
+      el.innerHTML = '<div class="empty"><strong>No messages yet</strong></div>';
+      return;
+    }
+    el.innerHTML = list.map(m => {
+      const sel = selectedMsg?.msg_id === m.msg_id ? " selected" : "";
+      const bot = m.is_bot ? " bot" : "";
+      const av = m.is_bot ? "" : `<div class="avatar" style="background:${avatarColor(m.user_id || m.sender_name)}">${esc((m.sender_name || "U")[0].toUpperCase())}</div>`;
+      const q = m.reply_to_preview ? `<div class="reply-quote">↪ ${esc(m.reply_to_preview)}</div>` : "";
+      const med = m.media_type ? `<div class="badge">${esc(m.media_type)}</div>` : "";
       return `
-        <div class="msg${botCls}${sel}"
-             data-id="${m.msg_id}"
-             data-sender="${esc(m.sender_name)}"
-             data-text="${esc(m.text)}"
-             data-media="${esc(m.media_type)}"
-             data-bot="${m.is_bot ? '1' : '0'}">
-          <div class="meta">
-            <span class="sender">${esc(m.sender_name)}${m.username ? " @" + esc(m.username) : ""}</span>
-            <span>${esc(m.time)}</span>
+        <div class="msg-row${bot}">
+          ${av}
+          <div class="msg${bot}${sel}" data-id="${m.msg_id}" data-uid="${m.user_id || ""}" data-sender="${esc(m.sender_name)}" data-text="${esc(m.text)}" data-bot="${m.is_bot ? "1" : "0"}">
+            <div class="meta"><span class="sender">${esc(m.sender_name)}</span><span class="time">${esc(m.time)}</span></div>
+            ${q}${med}
+            <div class="body">${esc(m.text)}</div>
           </div>
-          ${quote}
-          ${media}
-          <div class="body">${esc(m.text)}</div>
-        </div>
-      `;
+        </div>`;
     }).join("");
 
-    document.querySelectorAll(".msg").forEach(el => {
-      el.addEventListener("click", () => {
-        const msgId = Number(el.dataset.id);
-        if (selectedMsg && selectedMsg.msg_id === msgId) {
-          clearSelection();
-        } else {
-          const previewText = el.dataset.text || (el.dataset.media ? `[${el.dataset.media}]` : "[Message]");
-          selectedMsg = {
-            msg_id: msgId,
-            sender: el.dataset.sender,
-            text: el.dataset.text,
-            preview: `${el.dataset.sender}: ${previewText}`.slice(0, 75),
-            is_bot: el.dataset.bot === "1"
-          };
-          editMode = false;
-          sendBtn.textContent = "Send";
-          document.querySelectorAll(".msg").forEach(x => x.classList.remove("selected"));
-          el.classList.add("selected");
-          replyPreview.textContent = `↩️ ${selectedMsg.preview}`;
-          editBtn.style.display = selectedMsg.is_bot ? "inline-block" : "none";
-          actionBar.classList.add("show");
-          replyInput.focus();
-        }
-      });
+    document.querySelectorAll(".msg").forEach(node => {
+      node.onclick = () => {
+        const id = Number(node.dataset.id);
+        if (selectedMsg?.msg_id === id) return clearSelection();
+        selectedMsg = {
+          msg_id: id,
+          user_id: node.dataset.uid ? Number(node.dataset.uid) : null,
+          sender: node.dataset.sender,
+          text: node.dataset.text,
+          preview: `${node.dataset.sender}: ${node.dataset.text || "[Media]"}`.slice(0, 75),
+          is_bot: node.dataset.bot === "1"
+        };
+        editMode = false;
+        $("actionModeLabel").textContent = "Replying to";
+        $("replyPreview").textContent = selectedMsg.preview;
+        $("sendBtn").textContent = "Reply";
+        $("editBtn").style.display = selectedMsg.is_bot ? "inline-block" : "none";
+        $("userInfoBtn").style.display = (!selectedMsg.is_bot && selectedMsg.user_id) ? "inline-block" : "none";
+        document.querySelectorAll(".msg").forEach(x => x.classList.remove("selected"));
+        node.classList.add("selected");
+        $("actionBar").classList.add("show");
+      };
     });
-
-    if (shouldStick) {
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-    }
+    if (stick) el.scrollTop = el.scrollHeight;
   }
 
   function startEditMode() {
-    if (!selectedMsg || !selectedMsg.is_bot) return;
+    if (!selectedMsg?.is_bot) return;
     editMode = true;
-    replyInput.value = selectedMsg.text || "";
-    replyPreview.textContent = `✏️ Editing bot message #${selectedMsg.msg_id}`;
-    sendBtn.textContent = "Save";
-    replyInput.focus();
+    $("actionModeLabel").textContent = `Editing #${selectedMsg.msg_id}`;
+    $("replyInput").value = selectedMsg.text || "";
+    $("sendBtn").textContent = "Save";
+    $("replyInput").focus();
   }
-
   function clearSelection() {
-    selectedMsg = null;
-    editMode = false;
-    sendBtn.textContent = "Send";
-    editBtn.style.display = "none";
-    actionBar.classList.remove("show");
+    selectedMsg = null; editMode = false;
+    $("sendBtn").textContent = "Send";
+    $("actionBar").classList.remove("show");
+    $("emojiDrawer").classList.remove("open");
     document.querySelectorAll(".msg").forEach(x => x.classList.remove("selected"));
   }
 
   async function submitAction() {
-    const text = replyInput.value.trim();
+    const text = $("replyInput").value.trim();
     if (!text || !activeChatId) return;
-    sendBtn.disabled = true;
+    $("sendBtn").disabled = true;
     try {
-      let res;
-      if (editMode && selectedMsg) {
-        res = await fetch("/api/edit", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id, text })
-        });
-      } else {
-        res = await fetch("/api/reply", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            chat_id: activeChatId,
-            chat_title: activeChatTitle,
-            text,
-            reply_to_msg_id: selectedMsg ? selectedMsg.msg_id : null,
-            reply_to_preview: selectedMsg ? selectedMsg.preview : null
-          })
-        });
-      }
+      const url = editMode ? "/api/edit" : "/api/reply";
+      const body = editMode
+        ? { chat_id: activeChatId, msg_id: selectedMsg.msg_id, text }
+        : { chat_id: activeChatId, chat_title: activeChatTitle, text, reply_to_msg_id: selectedMsg?.msg_id || null, reply_to_preview: selectedMsg?.preview || null };
+      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
       const out = await res.json();
-      if (!res.ok) {
-        tg.showAlert("Failed: " + (out.error || "Unknown error"));
-      } else {
-        tg.HapticFeedback?.impactOccurred("light");
-        replyInput.value = "";
-        clearSelection();
-        lastRenderedSignature = "";
-        await loadMessages(true);
-      }
-    } finally {
-      sendBtn.disabled = false;
-    }
+      if (!res.ok) return showToast(out.error || "Failed", true);
+      $("replyInput").value = "";
+      clearSelection();
+      lastRenderedSig = "";
+      showToast(editMode ? "Updated" : "Sent");
+      await loadMessages(true);
+    } finally { $("sendBtn").disabled = false; }
   }
 
   async function quickReact(emoji) {
-    if (!selectedMsg || !activeChatId) return;
-    const res = await fetch("/api/react", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id, emoji })
-    });
-    if (res.ok) {
-      tg.HapticFeedback?.notificationOccurred("success");
-      clearSelection();
-    } else {
-      const out = await res.json();
-      tg.showAlert("React failed: " + (out.error || "Error"));
-    }
-  }
-
-  async function quickPin() {
-    if (!selectedMsg || !activeChatId) return;
-    const res = await fetch("/api/pin", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id })
-    });
-    if (res.ok) {
-      tg.HapticFeedback?.notificationOccurred("success");
-      tg.showAlert("Message pinned.");
-      clearSelection();
-    } else {
-      const out = await res.json();
-      tg.showAlert("Pin failed: " + (out.error || "Error"));
-    }
-  }
-
-  async function quickDelete() {
-    if (!selectedMsg || !activeChatId) return;
-    const res = await fetch("/api/delete", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id })
-    });
-    if (res.ok) {
-      tg.HapticFeedback?.notificationOccurred("warning");
-      clearSelection();
-      lastRenderedSignature = "";
-      await loadMessages(false);
-    } else {
-      const out = await res.json();
-      tg.showAlert("Delete failed: " + (out.error || "Error"));
-    }
-  }
-
-  groupSelect.addEventListener("change", () => {
-    activeChatId = Number(groupSelect.value);
-    const found = groups.find(g => g.chat_id === activeChatId);
-    activeChatTitle = found ? found.chat_title : "";
+    if (!selectedMsg) return;
+    const res = await fetch("/api/react", { method: "POST", headers, body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id, emoji }) });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Error", true);
+    showToast(emoji ? `Reacted ${emoji}` : "Reaction cleared");
     clearSelection();
-    lastRenderedSignature = "";
-    loadMessages(true);
-  });
+  }
+  async function quickPin() {
+    if (!selectedMsg) return;
+    const res = await fetch("/api/pin", { method: "POST", headers, body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id }) });
+    if (res.ok) { showToast("Pinned"); clearSelection(); } else showToast((await res.json()).error, true);
+  }
+  function quickDelete() {
+    if (!selectedMsg) return;
+    const run = async () => {
+      const res = await fetch("/api/delete", { method: "POST", headers, body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id }) });
+      if (res.ok) { showToast("Deleted"); clearSelection(); lastRenderedSig = ""; loadMessages(false); }
+      else showToast((await res.json()).error, true);
+    };
+    if (tg.showConfirm) tg.showConfirm("Delete this message?", ok => ok && run());
+    else if (confirm("Delete this message?")) run();
+  }
 
-  document.getElementById("refreshBtn").addEventListener("click", () => {
-    lastRenderedSignature = "";
-    loadMessages(true);
-  });
-  sendBtn.addEventListener("click", submitAction);
+  // ===== USER MOD MODAL =====
+  async function openUserModal() {
+    if (!selectedMsg?.user_id) return;
+    $("modalUserTitle").textContent = `${selectedMsg.sender} (${selectedMsg.user_id})`;
+    $("modalUserBody").textContent = "Loading profile...";
+    $("userModal").classList.add("open");
+    const res = await fetch(`/api/user_info?chat_id=${activeChatId}&user_id=${selectedMsg.user_id}`, { headers });
+    if (!res.ok) { $("modalUserBody").textContent = "Failed to load user data."; return; }
+    const u = await res.json();
+    $("modalUserBody").innerHTML = `
+      <div><b>AI Trust Score:</b> ${u.trust_score}% &nbsp;|&nbsp; <b>Trusted:</b> ${u.is_trusted ? "✅ Yes" : "No"}</div>
+      <div><b>Level:</b> ${u.level} (${u.xp} XP) &nbsp;|&nbsp; <b>Rep:</b> ⭐ ${u.rep_points}</div>
+      <div><b>Messages:</b> ${u.total_messages} (${u.messages_24h} in 24h)</div>
+      <div><b>Warnings:</b> ${u.warn_count}/3 active (${u.total_warnings_ever} total)</div>
+    `;
+  }
+  function closeUserModal() { $("userModal").classList.remove("open"); }
+  async function modUser(action) {
+    if (!selectedMsg?.user_id) return;
+    const res = await fetch("/api/moderate", {
+      method: "POST", headers,
+      body: JSON.stringify({ chat_id: activeChatId, user_id: selectedMsg.user_id, action })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Action failed", true);
+    showToast(out.message || "Done");
+    openUserModal();
+  }
 
+  // ===== SETTINGS (SCHEMA-DRIVEN) =====
+  async function loadSettings() {
+    if (!activeChatId) return;
+    const box = $("settingsContainer");
+    box.innerHTML = '<div class="empty">Loading settings...</div>';
+    const res = await fetch(`/api/settings?chat_id=${activeChatId}`, { headers });
+    if (!res.ok) { box.innerHTML = '<div class="empty">Failed to load settings.</div>'; return; }
+    const { schema, values } = await res.json();
+
+    box.innerHTML = schema.map(sec => `
+      <div class="card">
+        <div class="card-title">${esc(sec.section)}</div>
+        ${sec.fields.map(f => {
+          const val = values[f.key];
+          if (f.type === "bool") {
+            return `<div class="field-row">
+              <div><div class="field-label">${esc(f.label)}</div>${f.desc ? `<div class="field-desc">${esc(f.desc)}</div>` : ""}</div>
+              <label class="switch"><input type="checkbox" ${val ? "checked" : ""} onchange="saveSetting('${f.key}', this.checked)"><span class="slider"></span></label>
+            </div>`;
+          }
+          if (f.type === "select") {
+            return `<div class="field-row">
+              <div class="field-label">${esc(f.label)}</div>
+              <select class="ctrl" onchange="saveSetting('${f.key}', this.value)">
+                ${f.options.map(o => `<option value="${esc(o)}" ${val === o ? "selected" : ""}>${esc(o)}</option>`).join("")}
+              </select>
+            </div>`;
+          }
+          if (f.type === "int") {
+            return `<div class="field-row">
+              <div><div class="field-label">${esc(f.label)}</div>${f.desc ? `<div class="field-desc">${esc(f.desc)}</div>` : ""}</div>
+              <input type="number" class="ctrl" min="${f.min ?? 0}" max="${f.max ?? 9999}" value="${val ?? 0}" onchange="saveSetting('${f.key}', Number(this.value))">
+            </div>`;
+          }
+          return `<div class="field-row col">
+            <div><div class="field-label">${esc(f.label)}</div>${f.desc ? `<div class="field-desc">${esc(f.desc)}</div>` : ""}</div>
+            <textarea class="ctrl" onblur="saveSetting('${f.key}', this.value.trim() || null)">${esc(val || "")}</textarea>
+          </div>`;
+        }).join("")}
+      </div>
+    `).join("");
+  }
+
+  async function saveSetting(key, value) {
+    const res = await fetch("/api/settings", {
+      method: "POST", headers,
+      body: JSON.stringify({ chat_id: activeChatId, key, value })
+    });
+    if (res.ok) showToast(`Saved ${key.replace(/_/g, " ")}`);
+    else showToast((await res.json()).error || "Save failed", true);
+  }
+
+  // ===== TOOLS =====
+  async function loadTools() {
+    const [annRes, rssRes] = await Promise.all([
+      fetch("/api/announcements", { headers }),
+      fetch(`/api/rss?chat_id=${activeChatId || ""}`, { headers })
+    ]);
+    if (annRes.ok) {
+      const items = (await annRes.json()).announcements || [];
+      $("annList").innerHTML = items.length ? items.map(a => `
+        <div class="list-item">
+          <div><b>#${a.id}</b> [${esc(a.type)} ${esc(a.time_val)}]<div style="color:var(--hint);font-size:12px;">${esc(a.text).slice(0, 60)}</div></div>
+          <button class="qa-btn danger" onclick="delAnnouncement(${a.id})">Del</button>
+        </div>`).join("") : '<div class="field-desc">No active schedules.</div>';
+    }
+    if (rssRes.ok) {
+      const feeds = (await rssRes.json()).feeds || [];
+      $("rssList").innerHTML = feeds.length ? feeds.map(f => `
+        <div class="list-item">
+          <div style="overflow:hidden;text-overflow:ellipsis;">${esc(f.feed_url)}</div>
+          <button class="qa-btn danger" onclick="delRss('${esc(f.feed_url)}')">Del</button>
+        </div>`).join("") : '<div class="field-desc">No RSS feeds in this group.</div>';
+    }
+  }
+
+  async function addAnnouncement() {
+    const res = await fetch("/api/announcements", {
+      method: "POST", headers,
+      body: JSON.stringify({ chat_id: $("annTarget").value, type: $("annType").value, time_val: $("annTime").value, text: $("annText").value })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error, true);
+    $("annText").value = "";
+    showToast("Scheduled");
+    loadTools();
+  }
+  async function delAnnouncement(id) {
+    await fetch(`/api/announcements?id=${id}`, { method: "DELETE", headers });
+    showToast("Removed");
+    loadTools();
+  }
+  async function addRss() {
+    const url = $("rssUrl").value.trim();
+    if (!url || !activeChatId) return;
+    await fetch("/api/rss", { method: "POST", headers, body: JSON.stringify({ chat_id: activeChatId, feed_url: url }) });
+    $("rssUrl").value = "";
+    showToast("Feed added");
+    loadTools();
+  }
+  async function delRss(url) {
+    await fetch("/api/rss", { method: "DELETE", headers, body: JSON.stringify({ chat_id: activeChatId, feed_url: url }) });
+    showToast("Feed removed");
+    loadTools();
+  }
+  async function sendBroadcast() {
+    const text = $("broadcastText").value.trim();
+    if (!text) return;
+    $("broadcastBtn").disabled = true;
+    try {
+      const res = await fetch("/api/broadcast", { method: "POST", headers, body: JSON.stringify({ text }) });
+      const out = await res.json();
+      if (!res.ok) return showToast(out.error, true);
+      $("broadcastText").value = "";
+      showToast(`Sent: ${out.sent}/${out.total} (Failed: ${out.failed})`);
+    } finally { $("broadcastBtn").disabled = false; }
+  }
+
+  // ===== STATS =====
+  async function loadStats() {
+    if (!activeChatId) return;
+    const days = $("statsDays").value;
+    const res = await fetch(`/api/stats?chat_id=${activeChatId}&days=${days}`, { headers });
+    if (!res.ok) return;
+    const { analytics, audit_logs, downloads } = await res.json();
+
+    $("analyticsGrid").innerHTML = [
+      ["Messages", analytics.messages ?? 0],
+      ["Joins / Leaves", `${analytics.joins ?? 0} / ${analytics.leaves ?? 0}`],
+      ["Spam Blocked", analytics.spam_blocks ?? 0],
+      ["Warnings", analytics.warnings ?? 0]
+    ].map(([l, v]) => `<div class="stat-box"><div class="stat-val">${esc(v)}</div><div class="stat-lbl">${esc(l)}</div></div>`).join("");
+
+    $("auditList").innerHTML = audit_logs.length ? audit_logs.map(l => `
+      <div class="list-item">
+        <div><b>${esc(l.action)}</b> on <code>${esc(l.target)}</code><div class="field-desc">${esc(l.reason || "No reason")}</div></div>
+        <span class="time">${esc(l.time)}</span>
+      </div>`).join("") : '<div class="field-desc">No audit logs yet.</div>';
+
+    $("downloadsList").innerHTML = `<div class="field-desc" style="margin-bottom:6px;">Total downloads: <b>${downloads.total}</b></div>` +
+      (downloads.items.length ? downloads.items.map(d => `
+        <div class="list-item">
+          <div><b>${esc(d.name)}</b> v${esc(d.version)} ${d.latest ? "🆕" : ""}</div>
+          <span>${d.count}</span>
+        </div>`).join("") : '<div class="field-desc">No tracked downloads yet.</div>');
+  }
+
+  // ===== EVENTS =====
+  $("groupSelect").onchange = () => {
+    activeChatId = Number($("groupSelect").value);
+    activeChatTitle = groups.find(g => g.chat_id === activeChatId)?.chat_title || "";
+    clearSelection();
+    lastRenderedSig = "";
+    loadMessages(true);
+    loadAllowedReactions();
+    if (activeTab === "settings") loadSettings();
+    if (activeTab === "tools") loadTools();
+    if (activeTab === "stats") loadStats();
+  };
+
+  $("refreshBtn").onclick = async () => {
+    $("refreshBtn").classList.add("spinning");
+    lastRenderedSig = "";
+    if (activeTab === "inbox") await Promise.all([loadMessages(true), loadAllowedReactions(true)]);
+    if (activeTab === "settings") await loadSettings();
+    if (activeTab === "tools") await loadTools();
+    if (activeTab === "stats") await loadStats();
+    setTimeout(() => $("refreshBtn").classList.remove("spinning"), 350);
+  };
+
+  $("sendBtn").onclick = submitAction;
   loadGroups();
   setInterval(() => {
-    if (!document.hidden && activeChatId) loadMessages(false);
+    if (!document.hidden && activeTab === "inbox" && activeChatId) loadMessages(false);
   }, 4000);
 </script>
 </body>
