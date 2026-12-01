@@ -46,10 +46,19 @@ from modules.admin.ai_assistant import _calculate_trust_score
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# EASY CUSTOMIZATION: SETTINGS SCHEMA
+# EASY CUSTOMIZATION: PREFERRED REACTION EMOJIS & SETTINGS SCHEMA
+# ==============================================================================
+PREFERRED_EMOJIS = ["🔥", "👍", "❤️", "😂", "👏", "🎉", "🤔", "💯"]
+
+
+def _prioritize_emojis(emojis: list[str]) -> list[str]:
+    pref = [e for e in PREFERRED_EMOJIS if e in emojis]
+    rest = [e for e in emojis if e not in PREFERRED_EMOJIS]
+    return pref + rest
+
+
 # Add, remove, or reorder group settings here. The Mini App UI builds itself
 # automatically from this list. Supported types: bool, select, int, textarea.
-# ==============================================================================
 SETTINGS_SCHEMA = [
     {
         "section": "Moderation & Anti-Spam",
@@ -238,17 +247,45 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         async def _fetch():
             chat_info = await ptb_app.bot.get_chat(chat_id)
             avail = getattr(chat_info, "available_reactions", None)
-            if avail is None:
-                return {"mode": "all", "emojis": ALL_STANDARD_REACTIONS}
+
+            # None means all standard Telegram reactions are permitted.
+            # If Telegram returns an empty list/tuple on a group where reactions
+            # actually work, falling back to ALL_STANDARD_REACTIONS avoids
+            # falsely hiding emojis (if disallowed, set_message_reaction will say so).
+            if not avail:
+                return {
+                    "mode": "all",
+                    "emojis": _prioritize_emojis(ALL_STANDARD_REACTIONS),
+                    "raw_count": 0,
+                }
+
             emojis = [r.emoji for r in avail if isinstance(r, ReactionTypeEmoji)]
-            return {"mode": "none" if not emojis else "restricted", "emojis": emojis}
+            if not emojis:
+                # Group only configured custom/paid reactions; still offer standard
+                # emojis as fallback so the admin isn't locked out.
+                return {
+                    "mode": "fallback_all",
+                    "emojis": _prioritize_emojis(ALL_STANDARD_REACTIONS),
+                    "raw_count": len(avail),
+                }
+
+            return {
+                "mode": "restricted",
+                "emojis": _prioritize_emojis(emojis),
+                "raw_count": len(avail),
+            }
 
         try:
             payload = run_async(_fetch())
             reactions_cache[chat_id] = (time.time(), payload)
             return jsonify(payload)
-        except TelegramError:
-            return jsonify({"mode": "all", "emojis": ALL_STANDARD_REACTIONS})
+        except TelegramError as e:
+            logger.warning("get_chat failed for %s: %s; returning default reactions", chat_id, e)
+            return jsonify({
+                "mode": "fallback_all",
+                "emojis": _prioritize_emojis(ALL_STANDARD_REACTIONS),
+                "raw_count": 0,
+            })
 
     # ================= INBOX MESSAGES =================
 
@@ -869,7 +906,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   .reply-prev { font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
   .emoji-row { display: flex; align-items: center; gap: 6px; }
-  #emojiStrip { display: flex; gap: 4px; overflow-x: auto; flex: 1; scrollbar-width: none; }
+  #emojiStrip { display: flex; align-items: center; gap: 4px; overflow-x: auto; flex: 1; scrollbar-width: none; }
   #emojiStrip::-webkit-scrollbar { display: none; }
   .emoji-btn {
     min-width: 34px; height: 34px; border-radius: 50%; border: none;
@@ -968,6 +1005,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="emoji-row">
         <div id="emojiStrip"></div>
+        <input id="customEmojiInput" type="text" placeholder="Emoji" style="width:54px;padding:6px;font-size:15px;text-align:center;" onkeydown="if(event.key==='Enter'){event.preventDefault();quickReact(this.value.trim());this.value='';}" />
         <button class="icon-btn" id="moreEmojisBtn" style="width:34px;height:34px;display:none;" onclick="toggleEmojiDrawer()">😊</button>
       </div>
       <div id="emojiDrawer"></div>
@@ -1159,16 +1197,21 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     const res = await fetch(`/api/reactions?chat_id=${activeChatId}${force ? "&refresh=1" : ""}`, { headers });
     if (!res.ok) return;
     allowedReactions = await res.json();
-    const list = allowedReactions.emojis || [];
     $("emojiDrawer").classList.remove("open");
-    if (allowedReactions.mode === "none" || !list.length) {
-      $("emojiStrip").innerHTML = '<span style="font-size:12px;color:var(--hint)">Reactions disabled</span>';
-      $("moreEmojisBtn").style.display = "none";
-      return;
-    }
+
+    const list = (allowedReactions.emojis && allowedReactions.emojis.length)
+      ? allowedReactions.emojis
+      : ["👍","❤️","🔥","😂","😮","😢","🙏","👏","🎉","🤔","💯","⚡"];
+
+    const note = allowedReactions.raw_count === 0 && allowedReactions.mode !== "all"
+      ? '<span style="font-size:11px;color:var(--hint);margin-right:4px;white-space:nowrap;">Default set:</span>'
+      : "";
+
     $("emojiStrip").innerHTML =
+      note +
       `<button class="emoji-btn clear-btn" onclick="quickReact('')">Clear</button>` +
       list.slice(0, 12).map(e => `<button class="emoji-btn" onclick="quickReact('${esc(e)}')">${esc(e)}</button>`).join("");
+
     if (list.length > 12) {
       $("moreEmojisBtn").style.display = "inline-flex";
       $("emojiDrawer").innerHTML = list.map(e => `<button class="emoji-btn" onclick="quickReact('${esc(e)}')">${esc(e)}</button>`).join("");
