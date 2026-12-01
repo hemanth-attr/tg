@@ -97,7 +97,6 @@ async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ WEBHOOK_URL is not configured.")
         return
 
-    # Refresh the private menu button automatically when admin runs /inbox
     try:
         await context.bot.set_chat_menu_button(
             chat_id=user.id,
