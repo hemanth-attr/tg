@@ -40,6 +40,12 @@ from modules.content.rss_automation import check_rss_feeds
 from modules.content.file_delivery import verify_callback, getfile_command, send_join_message, upload_command, dlstats_command
 from modules.content.broadcast import broadcast_command
 from modules.admin.ai_assistant import ask_command
+from modules.admin.ai_assistant import ask_command
+from modules.admin.miniapp_api import (
+    inbox_command,
+    register_miniapp_routes,
+    setup_admin_menu_buttons,
+)
 
 # ================= Configuration =================
 from config import *
@@ -1908,7 +1914,48 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text(f"❌ **Failed.**\nTelegram rejected '{selected_reaction}'.\nMake sure it is a valid single emoji.")
 
 # --- MESSAGE HANDLER ---
+async def _log_for_miniapp(msg: Message, chat: Chat):
+    """Silently stores clean group messages (and edits) for the Admin Mini App inbox."""
+    user = msg.from_user
+    if not user or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
 
+    media_type = None
+    if msg.photo:
+        media_type = "photo"
+    elif msg.video:
+        media_type = "video"
+    elif msg.document:
+        media_type = f"file: {msg.document.file_name or 'document'}"
+    elif msg.sticker:
+        media_type = "sticker"
+    elif msg.voice:
+        media_type = "voice"
+    elif msg.audio:
+        media_type = "audio"
+
+    reply_to_msg_id = None
+    reply_to_preview = None
+    if msg.reply_to_message:
+        ref = msg.reply_to_message
+        reply_to_msg_id = ref.message_id
+        ref_name = ref.from_user.first_name if ref.from_user else "User"
+        ref_body = (ref.text or ref.caption or "[Media]").replace("\n", " ")
+        reply_to_preview = f"{ref_name}: {ref_body}"[:75]
+
+    await db.save_group_message(
+        chat_id=chat.id,
+        chat_title=chat.title or str(chat.id),
+        msg_id=msg.message_id,
+        user_id=user.id,
+        sender_name=user.first_name or "User",
+        username=user.username,
+        text=msg.text or msg.caption or "",
+        media_type=media_type,
+        reply_to_msg_id=reply_to_msg_id,
+        reply_to_preview=reply_to_preview,
+        is_bot=bool(user.is_bot),
+    )
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- FIX 1: Check for Message OR Edited Message ---
     # This allows the bot to check text even if the user edits it later.
@@ -1971,12 +2018,15 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await db.add_reputation(user.id, ref.id, chat.id, 1)
                     await check_and_award_achievements(update, context, chat.id, ref.id)
  
-    if user.id in SYSTEM_BOT_IDS: return
+    if user.id in SYSTEM_BOT_IDS:
+        await _log_for_miniapp(current_msg, chat)
+        return
         
     admin_ids = await get_admin_ids(chat, context)
 
     # Check for Admins
     if user.id in admin_ids:
+        await _log_for_miniapp(current_msg, chat)
         return # Admins are ignored for spam checks
     
     # --- Regular User Spam Checks ---
@@ -2040,6 +2090,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Only check media flooding if the setting is enabled for this group
         if settings.get("media_flood_protection", True) and is_flood_spam(user.id):
             await handle_spam("flooding (media)", spam_action="delete_warn")
+            return
+        await _log_for_miniapp(current_msg, chat)
         return
 
     is_critical_first = await is_first_message_critical(chat.id, user.id, settings.get("strict_mode", False))
@@ -2068,6 +2120,13 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if settings.get("username_required", False) and not user.username:
         await handle_spam("no username", spam_action="delete_warn")
         return
+
+# Per-group username requirement (uses DB setting instead of global constant)
+    if settings.get("username_required", False) and not user.username:
+        await handle_spam("no username", spam_action="delete_warn")
+        return
+
+    await _log_for_miniapp(current_msg, chat)
 
 # ================= Flask Routes =================
 
@@ -2124,6 +2183,9 @@ async def setup_bot_application():
     application.add_handler(CommandHandler("ntf", ntf_command))
     application.add_handler(CommandHandler("id", id_command))
     application.add_handler(CommandHandler("info", info_command))
+    application.add_handler(CommandHandler("id", id_command))
+    application.add_handler(CommandHandler("info", info_command))
+    application.add_handler(CommandHandler("inbox", inbox_command, filters=filters.ChatType.PRIVATE))
     
     # Admin Tools
     application.add_handler(CommandHandler("rscore", rscore_command))
@@ -2207,6 +2269,9 @@ async def setup_bot_application():
     application.job_queue.run_repeating(periodic_cleanup_job, interval=3600, first=5)
     application.job_queue.run_repeating(check_rss_feeds, interval=900, first=10)  # Every 15 minutes
     logger.info("Scheduled periodic warning cleanup job and RSS job.")
+
+    logger.info("Scheduled periodic warning cleanup job and RSS job.")
+    register_miniapp_routes(app, application, asyncio.get_running_loop())
     
     await application.initialize()
     await application.start()
@@ -2249,6 +2314,7 @@ async def run_bot_server():
         await asyncio.sleep(3) # Wait 3 seconds for Hypercorn to start
         if WEBHOOK_URL:
             await setup_webhook()
+            await setup_admin_menu_buttons(application.bot)
             
     # 3. Start the background task
     asyncio.create_task(set_webhook_delayed())
