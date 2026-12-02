@@ -291,7 +291,8 @@ async def setup_database():
                         ADD COLUMN IF NOT EXISTS spam_action TEXT DEFAULT 'warn',
                         ADD COLUMN IF NOT EXISTS username_required BOOLEAN DEFAULT FALSE,
                         ADD COLUMN IF NOT EXISTS media_flood_protection BOOLEAN DEFAULT TRUE,
-                        ADD COLUMN IF NOT EXISTS leave_auto_delete INTEGER DEFAULT 0
+                        ADD COLUMN IF NOT EXISTS leave_auto_delete INTEGER DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS private_warnings BOOLEAN DEFAULT FALSE
                     """)
                     logging.info("Verified 'chat_settings' extensions.")
                 except Exception as e:
@@ -344,7 +345,8 @@ async def get_chat_settings(chat_id: int) -> dict:
         "xp_enabled": False, "reputation_enabled": True, "xp_per_message": 1,
         "xp_cooldown": 60, "xp_notifications": True, "flood_threshold": 3,
         "flood_interval": 5, "raid_threshold": 10, "raid_window": 60, "spam_action": "warn",
-        "username_required": False, "media_flood_protection": True
+        "username_required": False, "media_flood_protection": True,
+        "private_warnings": False
     }
     if not pool:
         return default_settings
@@ -383,7 +385,8 @@ async def set_chat_setting(chat_id: int, setting_name: str, value):
         'xp_enabled', 'reputation_enabled', 'xp_per_message', 'xp_cooldown', 
         'xp_notifications', 'flood_threshold', 'flood_interval', 
         'raid_threshold', 'raid_window', 'spam_action',
-        'username_required', 'media_flood_protection'
+        'username_required', 'media_flood_protection',
+        'private_warnings'
     }
     if setting_name not in _VALID_SETTINGS:
         logging.error("Invalid setting name rejected: %s", setting_name)
