@@ -1458,8 +1458,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 3. Default Start
-    await send_join_message(update, context)
+    # 3. Default Start -> deliver default file flow
+  await send_join_message(update, context, "default")
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1937,7 +1937,7 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
         # User sent regular text like "hi" or "give file"
         # We redirect them to the join/verification process
         await db.log_private_user(user.id)
-        await send_join_message(update, context)
+        await send_join_message(update, context, "default")
         return
 
     # Extract Chat ID
