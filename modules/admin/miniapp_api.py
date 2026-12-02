@@ -197,6 +197,19 @@ async def _execute_scheduled_post(context: ContextTypes.DEFAULT_TYPE):
         logger.error("Scheduled announcement failed for %s: %s", job.chat_id, e)
 
 
+def _parse_inline_buttons(raw: str) -> InlineKeyboardMarkup | None:
+    if not raw or not raw.strip():
+        return None
+    rows = []
+    for line in raw.strip().splitlines():
+        if "|" not in line:
+            continue
+        label, url = [p.strip() for p in line.split("|", 1)]
+        if label and url.startswith(("http://", "https://", "tg://")):
+            rows.append([InlineKeyboardButton(label, url=url)])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEventLoop):
     """Attaches the Mini App page and all authenticated JSON API endpoints to Flask."""
     reactions_cache: dict[int, tuple[float, dict]] = {}
@@ -250,10 +263,6 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             chat_info = await ptb_app.bot.get_chat(chat_id)
             avail = getattr(chat_info, "available_reactions", None)
 
-            # None means all standard Telegram reactions are permitted.
-            # If Telegram returns an empty list/tuple on a group where reactions
-            # actually work, falling back to ALL_STANDARD_REACTIONS avoids
-            # falsely hiding emojis (if disallowed, set_message_reaction will say so).
             if not avail:
                 return {
                     "mode": "all",
@@ -263,8 +272,6 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
 
             emojis = [r.emoji for r in avail if isinstance(r, ReactionTypeEmoji)]
             if not emojis:
-                # Group only configured custom/paid reactions; still offer standard
-                # emojis as fallback so the admin isn't locked out.
                 return {
                     "mode": "fallback_all",
                     "emojis": _prioritize_emojis(ALL_STANDARD_REACTIONS),
@@ -337,6 +344,8 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         reply_to_msg_id = data.get("reply_to_msg_id") or None
         reply_to_preview = data.get("reply_to_preview") or None
         use_html = str(data.get("use_html", "true")).lower() in ("1", "true", "yes")
+        buttons_raw = data.get("buttons", "")
+        reply_markup = _parse_inline_buttons(buttons_raw)
 
         if not chat_id or (not text and not media_file):
             return jsonify({"error": "Provide a message or attach a file"}), 400
@@ -348,6 +357,8 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         async def _send():
             cid = int(chat_id)
             kwargs = {"chat_id": cid}
+            if reply_markup:
+                kwargs["reply_markup"] = reply_markup
             if reply_to_msg_id:
                 kwargs["reply_parameters"] = ReplyParameters(
                     message_id=int(reply_to_msg_id), allow_sending_without_reply=True
@@ -423,6 +434,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             return jsonify({"ok": True})
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
+
     @flask_app.route("/api/react", methods=["POST"])
     def api_react():
         if not require_admin():
@@ -574,6 +586,16 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                 await db.clear_warning_async(cid, uid)
                 await log_action(cid, actor_id, uid, "clear_warnings")
                 return "Warnings cleared"
+            elif action == "set_rep":
+                val = int(data.get("value", 0))
+                await db.set_reputation(uid, val)
+                await log_action(cid, actor_id, uid, "set_reputation", metadata={"points": val})
+                return f"Reputation set to {val}"
+            elif action == "set_mcount":
+                val = int(data.get("value", 0))
+                await db.set_message_count(cid, uid, val)
+                await log_action(cid, actor_id, uid, "set_mcount", metadata={"count": val})
+                return f"Message count set to {val}"
             raise ValueError("Unknown action")
 
         try:
@@ -582,7 +604,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         except Exception as e:
             return jsonify({"error": str(e)}), 400
 
-    # ================= GROUP SETTINGS (SCHEMA-DRIVEN) =================
+    # ================= GROUP SETTINGS & EMERGENCY LOCKDOWN =================
 
     @flask_app.route("/api/settings", methods=["GET", "POST"])
     def api_settings():
@@ -615,7 +637,67 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         except Exception as e:
             return jsonify({"error": str(e)}), 400
 
-    # ================= TOOLS: SCHEDULER, RSS, BROADCAST =================
+    @flask_app.route("/api/lockdown", methods=["GET", "POST"])
+    def api_lockdown():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            try:
+                chat_id = int(request.args.get("chat_id", ""))
+            except ValueError:
+                return jsonify({"error": "Invalid chat_id"}), 400
+
+            async def _get_state():
+                pool = await db.get_pool()
+                if not pool:
+                    return False
+                async with pool.acquire() as conn:
+                    row = await conn.fetchrow("SELECT is_active FROM raid_state WHERE chat_id = $1", chat_id)
+                    return bool(row["is_active"]) if row else False
+
+            return jsonify({"locked": run_async(_get_state())})
+
+        data = request.get_json(silent=True) or {}
+        chat_id = data.get("chat_id")
+        lock = bool(data.get("lock"))
+        if not chat_id:
+            return jsonify({"error": "Missing chat_id"}), 400
+
+        async def _toggle():
+            cid = int(chat_id)
+            perms = ChatPermissions(can_send_messages=not lock) if lock else ChatPermissions(
+                can_send_messages=True, can_send_audios=True, can_send_documents=True,
+                can_send_photos=True, can_send_videos=True, can_send_polls=True,
+                can_send_other_messages=True, can_add_web_page_previews=True, can_invite_users=True,
+            )
+            await ptb_app.bot.set_chat_permissions(cid, perms)
+            pool = await db.get_pool()
+            if pool:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO raid_state (chat_id, is_active, activated_at)
+                        VALUES ($1, $2, NOW())
+                        ON CONFLICT (chat_id) DO UPDATE SET is_active = $2, activated_at = NOW()
+                        """,
+                        cid, lock,
+                    )
+            await log_action(cid, int(admin["id"]), None, "lockdown_on" if lock else "lockdown_off")
+            await ptb_app.bot.send_message(
+                cid,
+                "🔒 <b>Group Locked</b> by Admin." if lock else "🔓 <b>Group Unlocked</b> by Admin.",
+                parse_mode="HTML",
+            )
+
+        try:
+            run_async(_toggle())
+            return jsonify({"ok": True, "locked": lock})
+        except TelegramError as e:
+            return jsonify({"error": str(e)}), 400
+
+    # ================= TOOLS: SCHEDULER, RSS, TEMPLATES, BROADCAST =================
 
     @flask_app.route("/api/announcements", methods=["GET", "POST", "DELETE"])
     def api_announcements():
@@ -707,12 +789,71 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         run_async(db.add_rss_feed(url, int(chat_id)))
         return jsonify({"ok": True})
 
+    @flask_app.route("/api/templates", methods=["GET", "POST"])
+    def api_templates():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            rows = run_async(db.get_all_templates())
+            return jsonify({
+                "templates": [
+                    {
+                        "name": r["name"],
+                        "file_type": r["file_type"],
+                        "uploaded_at": r["uploaded_at"].strftime("%d %b %Y") if r.get("uploaded_at") else "",
+                    }
+                    for r in rows
+                ]
+            })
+
+        name = (request.form.get("name") or "").strip().lower()
+        version = (request.form.get("version") or "").strip() or None
+        changelog = (request.form.get("changelog") or "").strip() or None
+        announce = str(request.form.get("announce", "false")).lower() in ("1", "true", "yes")
+        up_file = request.files.get("file")
+
+        if not name or not up_file:
+            return jsonify({"error": "Template name and file are required"}), 400
+
+        file_bytes = up_file.read()
+        filename = up_file.filename or f"{name}.bin"
+        admin_id = int(admin["id"])
+
+        async def _upload():
+            # Send to the admin's private chat to obtain a reusable Telegram file_id
+            inp = InputFile(io.BytesIO(file_bytes), filename=filename)
+            sent = await ptb_app.bot.send_document(
+                chat_id=admin_id, document=inp, caption=f"📦 Stored template: {name} {version or ''}"
+            )
+            file_id = sent.document.file_id
+            await db.add_template(name, file_id, "document", admin_id, version=version, changelog=changelog)
+
+            if announce and version:
+                note = f"🆕 <b>New Release: {name.upper()}</b> v{version}"
+                if changelog:
+                    note += f"\n\n✨ <b>Changelog:</b>\n{changelog}"
+                for ch_id in CHANNEL_DATA.keys():
+                    try:
+                        await ptb_app.bot.send_message(ch_id, note, parse_mode="HTML")
+                    except TelegramError:
+                        pass
+
+        try:
+            run_async(_upload(), timeout=30)
+            return jsonify({"ok": True})
+        except TelegramError as e:
+            return jsonify({"error": str(e)}), 400
+
     @flask_app.route("/api/broadcast", methods=["POST"])
     def api_broadcast():
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
         data = request.get_json(silent=True) or {}
         text = (data.get("text") or "").strip()
+        buttons_raw = data.get("buttons", "")
+        reply_markup = _parse_inline_buttons(buttons_raw)
         if not text:
             return jsonify({"error": "Message text is required"}), 400
 
@@ -721,7 +862,9 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             sent, failed = 0, 0
             for i, u in enumerate(users):
                 try:
-                    await ptb_app.bot.send_message(u["user_id"], text)
+                    await ptb_app.bot.send_message(
+                        u["user_id"], text, parse_mode="HTML", reply_markup=reply_markup
+                    )
                     sent += 1
                 except Exception:
                     failed += 1
@@ -890,7 +1033,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   .switch input:checked + .slider { background: var(--accent); }
   .switch input:checked + .slider::before { transform: translateX(18px); }
 
-  input[type="text"], input[type="number"], select.ctrl, textarea.ctrl {
+  input[type="text"], input[type="number"], input[type="file"], select.ctrl, textarea.ctrl {
     padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--sec-bg); color: var(--text); font-size: 14px; font-family: inherit; outline: none;
   }
@@ -1055,6 +1198,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
 
   <!-- TAB 1: INBOX -->
   <section id="tab-inbox" class="tab-panel active">
+    <div style="padding:8px 12px 0;background:var(--sec-bg);">
+      <input id="inboxSearch" type="text" class="ctrl" style="width:100%;border-radius:999px;padding:7px 14px;" placeholder="🔍 Filter messages by sender or text..." oninput="filterInbox()" />
+    </div>
+
     <main id="messages"><div class="empty"><strong>Loading inbox...</strong></div></main>
 
     <div id="actionBar">
@@ -1087,6 +1234,11 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       <button class="qa-btn" onclick="clearMedia()">✕</button>
     </div>
 
+    <div id="htmlPreview" style="display:none;padding:8px 12px;background:var(--sec-bg);border-top:1px solid var(--border);font-size:13.5px;white-space:pre-wrap;"></div>
+    <div id="btnBox" style="display:none;padding:6px 12px;background:var(--card);border-top:1px solid var(--border);">
+      <textarea id="replyButtons" class="ctrl" style="min-height:46px;font-size:12.5px;" placeholder="Inline URL buttons (one per line):&#10;Download | https://example.com"></textarea>
+    </div>
+
     <div class="fmt-bar">
       <button class="fmt-btn" onclick="wrapTag('<b>','</b>')">B</button>
       <button class="fmt-btn" onclick="wrapTag('<i>','</i>')"><i>I</i></button>
@@ -1094,6 +1246,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       <button class="fmt-btn" onclick="wrapTag('<code>','</code>')">&lt;/&gt;</button>
       <button class="fmt-btn" onclick="wrapTag('<tg-spoiler>','</tg-spoiler>')">Spoiler</button>
       <button class="fmt-btn" onclick="insertLink()">🔗 Link</button>
+      <button class="fmt-btn" onclick="togglePreview()">👁 Preview</button>
+      <button class="fmt-btn" onclick="$('btnBox').style.display=$('btnBox').style.display==='none'?'block':'none'">🔘 Buttons</button>
     </div>
 
     <div class="composer" style="border-top:none;">
@@ -1114,6 +1268,21 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   <!-- TAB 3: TOOLS -->
   <section id="tab-tools" class="tab-panel">
     <div class="scroll-panel">
+      <div class="card">
+        <div class="card-title">Template / File Manager</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input id="tplName" type="text" class="ctrl" placeholder="Template name (e.g. plusui)" style="flex:1;" />
+          <input id="tplVer" type="text" class="ctrl" placeholder="v3.8.0" style="width:96px;" />
+        </div>
+        <textarea id="tplLog" class="ctrl" style="min-height:52px;" placeholder="Optional changelog..."></textarea>
+        <input id="tplFile" type="file" class="ctrl" />
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+          <input id="tplAnnounce" type="checkbox" /> Announce new version to channels
+        </label>
+        <button id="tplBtn" class="btn" onclick="uploadTemplate()">📦 Upload Template</button>
+        <div id="tplList"></div>
+      </div>
+
       <div class="card">
         <div class="card-title">Scheduled Announcements</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1141,7 +1310,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
 
       <div class="card">
         <div class="card-title">Broadcast to Private Bot Users</div>
-        <textarea id="broadcastText" class="ctrl" placeholder="Message to send to all users who started the bot..."></textarea>
+        <textarea id="broadcastText" class="ctrl" placeholder="Message to send to all users who started the bot (HTML supported)..."></textarea>
+        <textarea id="broadcastButtons" class="ctrl" style="min-height:46px;font-size:12.5px;" placeholder="Optional inline buttons (one per line):&#10;Visit Channel | https://t.me/example"></textarea>
         <button id="broadcastBtn" class="btn" onclick="sendBroadcast()">🚀 Send Broadcast</button>
       </div>
     </div>
@@ -1189,6 +1359,12 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         <button class="qa-btn" onclick="modUser('trust')">✅ Trust</button>
         <button class="qa-btn" onclick="modUser('untrust')">❌ Untrust</button>
         <button class="qa-btn" onclick="modUser('clear_warns')">🧹 Clear Warns</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">
+        <input id="setRepVal" type="number" class="ctrl" placeholder="Rep" style="width:90px;" />
+        <button class="qa-btn" onclick="modUserValue('set_rep', $('setRepVal').value)">Set Rep</button>
+        <input id="setMsgVal" type="number" class="ctrl" placeholder="Msgs" style="width:90px;" />
+        <button class="qa-btn" onclick="modUserValue('set_mcount', $('setMsgVal').value)">Set Msgs</button>
       </div>
     </div>
   </div>
@@ -1303,6 +1479,23 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   function toggleEmojiDrawer() { $("emojiDrawer").classList.toggle("open"); }
 
   // ===== INBOX =====
+  function filterInbox() {
+    const q = $("inboxSearch").value.trim().toLowerCase();
+    document.querySelectorAll(".msg-row").forEach(row => {
+      row.style.display = (!q || row.textContent.toLowerCase().includes(q)) ? "flex" : "none";
+    });
+  }
+
+  function togglePreview() {
+    const box = $("htmlPreview");
+    if (box.style.display === "none") {
+      box.innerHTML = $("replyInput").value || "<i>Nothing to preview</i>";
+      box.style.display = "block";
+    } else {
+      box.style.display = "none";
+    }
+  }
+
   async function loadMessages(forceScroll = false) {
     if (!activeChatId) return;
     const el = $("messages");
@@ -1358,6 +1551,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         $("actionBar").classList.add("show");
       };
     });
+
+    if ($("inboxSearch").value.trim()) filterInbox();
     if (stick) el.scrollTop = el.scrollHeight;
   }
 
@@ -1437,8 +1632,9 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         if (selectedMsg?.msg_id) fd.append("reply_to_msg_id", selectedMsg.msg_id);
         if (selectedMsg?.preview) fd.append("reply_to_preview", selectedMsg.preview);
         if (pendingFile) fd.append("media", pendingFile);
+        const btns = $("replyButtons").value.trim();
+        if (btns) fd.append("buttons", btns);
 
-        // Omit Content-Type so the browser sets multipart/form-data boundary automatically
         res = await fetch("/api/reply", {
           method: "POST",
           headers: { "X-Telegram-Init-Data": tg.initData || "" },
@@ -1448,6 +1644,9 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       const out = await res.json();
       if (!res.ok) return showToast(out.error || "Failed", true);
       $("replyInput").value = "";
+      $("replyButtons").value = "";
+      $("btnBox").style.display = "none";
+      $("htmlPreview").style.display = "none";
       clearMedia();
       clearSelection();
       lastRenderedSig = "";
@@ -1491,6 +1690,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     const res = await fetch(`/api/user_info?chat_id=${activeChatId}&user_id=${selectedMsg.user_id}`, { headers });
     if (!res.ok) { $("modalUserBody").textContent = "Failed to load user data."; return; }
     const u = await res.json();
+    $("setRepVal").value = u.rep_points ?? 0;
+    $("setMsgVal").value = u.total_messages ?? 0;
     $("modalUserBody").innerHTML = `
       <div><b>AI Trust Score:</b> ${u.trust_score}% &nbsp;|&nbsp; <b>Trusted:</b> ${u.is_trusted ? "✅ Yes" : "No"}</div>
       <div><b>Level:</b> ${u.level} (${u.xp} XP) &nbsp;|&nbsp; <b>Rep:</b> ⭐ ${u.rep_points}</div>
@@ -1510,17 +1711,46 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     showToast(out.message || "Done");
     openUserModal();
   }
+  async function modUserValue(action, val) {
+    if (!selectedMsg?.user_id || val === "") return;
+    const res = await fetch("/api/moderate", {
+      method: "POST", headers,
+      body: JSON.stringify({ chat_id: activeChatId, user_id: selectedMsg.user_id, action, value: Number(val) })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Failed", true);
+    showToast(out.message || "Updated");
+    openUserModal();
+  }
 
-  // ===== SETTINGS (SCHEMA-DRIVEN) =====
+  // ===== SETTINGS (SCHEMA-DRIVEN + EMERGENCY LOCKDOWN) =====
   async function loadSettings() {
     if (!activeChatId) return;
     const box = $("settingsContainer");
     box.innerHTML = '<div class="empty">Loading settings...</div>';
-    const res = await fetch(`/api/settings?chat_id=${activeChatId}`, { headers });
+    const [res, lockRes] = await Promise.all([
+      fetch(`/api/settings?chat_id=${activeChatId}`, { headers }),
+      fetch(`/api/lockdown?chat_id=${activeChatId}`, { headers })
+    ]);
     if (!res.ok) { box.innerHTML = '<div class="empty">Failed to load settings.</div>'; return; }
     const { schema, values } = await res.json();
+    const isLocked = lockRes.ok ? (await lockRes.json()).locked : false;
 
-    box.innerHTML = schema.map(sec => `
+    const panicCard = `
+      <div class="card">
+        <div class="card-title">Emergency Raid Control</div>
+        <div class="field-row">
+          <div>
+            <div class="field-label">${isLocked ? "🔒 Group is Locked" : "🔓 Group is Open"}</div>
+            <div class="field-desc">Instantly mute or unmute all non-admins</div>
+          </div>
+          <button class="btn ${isLocked ? "sec" : "danger"}" onclick="toggleLockdown(${!isLocked})">
+            ${isLocked ? "Unlock Group" : "Lock Group"}
+          </button>
+        </div>
+      </div>`;
+
+    box.innerHTML = panicCard + schema.map(sec => `
       <div class="card">
         <div class="card-title">${esc(sec.section)}</div>
         ${sec.fields.map(f => {
@@ -1554,6 +1784,17 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     `).join("");
   }
 
+  async function toggleLockdown(lock) {
+    const res = await fetch("/api/lockdown", {
+      method: "POST", headers,
+      body: JSON.stringify({ chat_id: activeChatId, lock })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Failed", true);
+    showToast(lock ? "Group locked" : "Group unlocked");
+    loadSettings();
+  }
+
   async function saveSetting(key, value) {
     const res = await fetch("/api/settings", {
       method: "POST", headers,
@@ -1564,7 +1805,44 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   }
 
   // ===== TOOLS =====
+  async function loadTemplates() {
+    const res = await fetch("/api/templates", { headers });
+    if (!res.ok) return;
+    const list = (await res.json()).templates || [];
+    $("tplList").innerHTML = list.length ? list.map(t => `
+      <div class="list-item">
+        <div><b>${esc(t.name)}</b> <span class="field-desc">(${esc(t.file_type)})</span></div>
+        <span class="time">${esc(t.uploaded_at)}</span>
+      </div>`).join("") : '<div class="field-desc">No templates uploaded yet.</div>';
+  }
+
+  async function uploadTemplate() {
+    const file = $("tplFile").files[0];
+    const name = $("tplName").value.trim();
+    if (!name || !file) return showToast("Name and file required", true);
+    $("tplBtn").disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("version", $("tplVer").value.trim());
+      fd.append("changelog", $("tplLog").value.trim());
+      fd.append("announce", $("tplAnnounce").checked ? "true" : "false");
+      fd.append("file", file);
+      const res = await fetch("/api/templates", {
+        method: "POST",
+        headers: { "X-Telegram-Init-Data": tg.initData || "" },
+        body: fd
+      });
+      const out = await res.json();
+      if (!res.ok) return showToast(out.error || "Upload failed", true);
+      $("tplName").value = ""; $("tplVer").value = ""; $("tplLog").value = ""; $("tplFile").value = "";
+      showToast("Template uploaded");
+      loadTemplates();
+    } finally { $("tplBtn").disabled = false; }
+  }
+
   async function loadTools() {
+    loadTemplates();
     const [annRes, rssRes] = await Promise.all([
       fetch("/api/announcements", { headers }),
       fetch(`/api/rss?chat_id=${activeChatId || ""}`, { headers })
@@ -1618,13 +1896,19 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   }
   async function sendBroadcast() {
     const text = $("broadcastText").value.trim();
+    const buttons = $("broadcastButtons").value.trim();
     if (!text) return;
     $("broadcastBtn").disabled = true;
     try {
-      const res = await fetch("/api/broadcast", { method: "POST", headers, body: JSON.stringify({ text }) });
+      const res = await fetch("/api/broadcast", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text, buttons })
+      });
       const out = await res.json();
       if (!res.ok) return showToast(out.error, true);
       $("broadcastText").value = "";
+      $("broadcastButtons").value = "";
       showToast(`Sent: ${out.sent}/${out.total} (Failed: ${out.failed})`);
     } finally { $("broadcastBtn").disabled = false; }
   }
