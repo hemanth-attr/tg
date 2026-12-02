@@ -264,6 +264,25 @@ async def setup_database():
                         PRIMARY KEY (chat_id, msg_id)
                     )
                 """)
+                # 20. Dynamic Required Channels (Force-Sub — unlimited groups/channels)
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS required_channels (
+                        chat_id BIGINT PRIMARY KEY,
+                        title TEXT,
+                        invite_url TEXT NOT NULL,
+                        is_active BOOLEAN DEFAULT TRUE,
+                        added_by BIGINT,
+                        added_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                """)
+
+                # 21. Global Bot Key-Value Settings (default_file, force_sub_enabled, etc.)
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS bot_settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    )
+                """)
 
                 logging.info("Database tables verified/created.")
                 
@@ -329,9 +348,27 @@ async def setup_database():
                     logging.info("Verified 'rss_feeds' extensions.")
                 except Exception as e:
                     logging.info("Error extending rss_feeds: %s", e)
+                    
+                try:
+                    await conn.execute("""
+                        ALTER TABLE templates ALTER COLUMN file_id DROP NOT NULL;
+                        ALTER TABLE templates
+                        ADD COLUMN IF NOT EXISTS file_url TEXT,
+                        ADD COLUMN IF NOT EXISTS version TEXT DEFAULT '1.0',
+                        ADD COLUMN IF NOT EXISTS changelog TEXT,
+                        ADD COLUMN IF NOT EXISTS description TEXT,
+                        ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+                        ADD COLUMN IF NOT EXISTS require_sub BOOLEAN DEFAULT TRUE,
+                        ADD COLUMN IF NOT EXISTS download_count INTEGER DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()
+                    """)
+                    logging.info("Verified 'templates' extensions.")
+                except Exception as e:
+                    logging.info("Error extending templates: %s", e)
                 
             except Exception as e:
                 logging.error(f"Error setting up database tables: {e}")
+            
 
 # ================= CHAT SETTINGS =================
 
@@ -812,84 +849,304 @@ async def increment_total_messages(chat_id: int, user_id: int):
             ON CONFLICT (chat_id, user_id) DO UPDATE SET total_messages = user_activity.total_messages + 1
         """, chat_id, user_id)
 
-# ================= TEMPLATES (NEW) =================
-async def add_template(name: str, file_id: str, file_type: str, user_id: int, version: str = None, changelog: str = None):
+# ================= BOT SETTINGS & REQUIRED CHANNELS =================
+
+async def get_bot_setting(key: str, default: str | None = None) -> str | None:
     pool = await get_pool()
-    if not pool: return
+    if not pool:
+        return default
     async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO templates (name, file_id, file_type, uploaded_by)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (name) DO UPDATE SET file_id = $2, file_type = $3, uploaded_by = $4, uploaded_at = NOW()
-        """, name, file_id, file_type, user_id)
-        
-        # Track in downloads table if version is provided
-        if version:
-            # Mark old versions as not latest
-            await conn.execute("""
-                UPDATE downloads SET is_latest = FALSE WHERE name = $1
-            """, name)
-            await conn.execute("""
-                INSERT INTO downloads (name, version, file_id, changelog, is_latest, is_active)
-                VALUES ($1, $2, $3, $4, TRUE, TRUE)
-            """, name, version, file_id, changelog)
+        val = await conn.fetchval("SELECT value FROM bot_settings WHERE key = $1", key)
+        return val if val is not None else default
+
+
+async def set_bot_setting(key: str, value: str):
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO bot_settings (key, value) VALUES ($1, $2)
+            ON CONFLICT (key) DO UPDATE SET value = $2
+            """,
+            key,
+            str(value),
+        )
+
+
+async def get_default_file_name() -> str:
+    return (await get_bot_setting("default_file", "default")) or "default"
+
+
+async def set_default_file_name(name: str):
+    await set_bot_setting("default_file", name.strip().lower())
+
+
+async def seed_required_channels(channel_data: dict):
+    """Seeds required_channels from config.CHANNEL_DATA once on first boot."""
+    pool = await get_pool()
+    if not pool:
+        return
+    seeded = await get_bot_setting("channels_seeded")
+    if seeded == "true":
+        return
+    async with pool.acquire() as conn:
+        count = await conn.fetchval("SELECT COUNT(*) FROM required_channels")
+        if count == 0 and channel_data:
+            for ch_id, url in channel_data.items():
+                title = url.rstrip("/").split("/")[-1]
+                await conn.execute(
+                    """
+                    INSERT INTO required_channels (chat_id, title, invite_url, is_active)
+                    VALUES ($1, $2, $3, TRUE)
+                    ON CONFLICT (chat_id) DO NOTHING
+                    """,
+                    int(ch_id),
+                    title,
+                    url,
+                )
+    await set_bot_setting("channels_seeded", "true")
+
+
+async def get_required_channels(active_only: bool = False) -> list:
+    pool = await get_pool()
+    if not pool:
+        return []
+    async with pool.acquire() as conn:
+        if active_only:
+            return await conn.fetch(
+                "SELECT * FROM required_channels WHERE is_active = TRUE ORDER BY added_at ASC"
+            )
+        return await conn.fetch(
+            "SELECT * FROM required_channels ORDER BY added_at ASC"
+        )
+
+
+async def add_required_channel(chat_id: int, title: str, invite_url: str, added_by: int):
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO required_channels (chat_id, title, invite_url, is_active, added_by)
+            VALUES ($1, $2, $3, TRUE, $4)
+            ON CONFLICT (chat_id) DO UPDATE
+            SET title = $2, invite_url = $3, is_active = TRUE
+            """,
+            chat_id,
+            title,
+            invite_url,
+            added_by,
+        )
+
+
+async def toggle_required_channel(chat_id: int) -> bool | None:
+    pool = await get_pool()
+    if not pool:
+        return None
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """
+            UPDATE required_channels
+            SET is_active = NOT is_active
+            WHERE chat_id = $1
+            RETURNING is_active
+            """,
+            chat_id,
+        )
+
+
+async def remove_required_channel(chat_id: int):
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM required_channels WHERE chat_id = $1", chat_id)
+
+
+# ================= TEMPLATES & FILE MANAGEMENT =================
+
+async def add_template(
+    name: str,
+    file_id: str | None,
+    file_type: str,
+    user_id: int,
+    version: str | None = None,
+    changelog: str | None = None,
+    file_url: str | None = None,
+    description: str | None = None,
+    require_sub: bool = True,
+):
+    pool = await get_pool()
+    if not pool:
+        return
+    clean_name = name.strip().lower()
+    ver = (version or "1.0").strip()
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO templates (
+                name, file_id, file_type, file_url, version, changelog,
+                description, is_active, require_sub, uploaded_by, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, $9, NOW())
+            ON CONFLICT (name) DO UPDATE SET
+                file_id = EXCLUDED.file_id,
+                file_type = EXCLUDED.file_type,
+                file_url = EXCLUDED.file_url,
+                version = EXCLUDED.version,
+                changelog = COALESCE(EXCLUDED.changelog, templates.changelog),
+                description = COALESCE(EXCLUDED.description, templates.description),
+                uploaded_by = EXCLUDED.uploaded_by,
+                uploaded_at = NOW(),
+                updated_at = NOW()
+            """,
+            clean_name,
+            file_id,
+            file_type,
+            file_url,
+            ver,
+            changelog,
+            description,
+            require_sub,
+            user_id,
+        )
+
+        # Always keep downloads version history in sync
+        await conn.execute("UPDATE downloads SET is_latest = FALSE WHERE name = $1", clean_name)
+        await conn.execute(
+            """
+            INSERT INTO downloads (name, version, file_id, file_url, description, changelog, is_latest, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE)
+            """,
+            clean_name,
+            ver,
+            file_id,
+            file_url,
+            description,
+            changelog,
+        )
+
 
 async def get_template(name: str) -> dict | None:
     pool = await get_pool()
-    if not pool: return None
+    if not pool:
+        return None
     async with pool.acquire() as conn:
-        return await conn.fetchrow("SELECT file_id, file_type FROM templates WHERE name = $1", name)
+        row = await conn.fetchrow("SELECT * FROM templates WHERE name = $1", name.strip().lower())
+        return dict(row) if row else None
 
-async def get_all_templates():
-    """Returns all templates for listing."""
+
+async def get_all_templates(active_only: bool = False) -> list:
     pool = await get_pool()
-    if not pool: return []
+    if not pool:
+        return []
     async with pool.acquire() as conn:
-        return await conn.fetch("SELECT name, file_type, uploaded_at FROM templates ORDER BY uploaded_at DESC")
+        if active_only:
+            rows = await conn.fetch(
+                "SELECT * FROM templates WHERE is_active = TRUE ORDER BY updated_at DESC NULLS LAST, uploaded_at DESC"
+            )
+        else:
+            rows = await conn.fetch(
+                "SELECT * FROM templates ORDER BY updated_at DESC NULLS LAST, uploaded_at DESC"
+            )
+        return [dict(r) for r in rows]
 
-# ================= DOWNLOAD STATISTICS (NEW) =================
+
+async def update_template_field(name: str, field: str, value):
+    pool = await get_pool()
+    if not pool:
+        return
+    allowed = {"is_active", "require_sub", "version", "changelog", "description"}
+    if field not in allowed:
+        logging.error("Rejected invalid template field: %s", field)
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE templates SET {field} = $2, updated_at = NOW() WHERE name = $1",
+            name.strip().lower(),
+            value,
+        )
+        if field in ("version", "changelog"):
+            await conn.execute(
+                f"UPDATE downloads SET {field} = $2 WHERE name = $1 AND is_latest = TRUE",
+                name.strip().lower(),
+                value,
+            )
+
+
+async def delete_template(name: str):
+    pool = await get_pool()
+    if not pool:
+        return
+    clean_name = name.strip().lower()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM templates WHERE name = $1", clean_name)
+        await conn.execute("UPDATE downloads SET is_active = FALSE WHERE name = $1", clean_name)
+
+
+# ================= DOWNLOAD STATISTICS =================
 
 async def increment_download_count(name: str):
-    """Increments the download count for the latest version of a template."""
     pool = await get_pool()
-    if not pool: return
+    if not pool:
+        return
+    clean_name = name.strip().lower()
     async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE downloads SET download_count = download_count + 1 
-            WHERE name = $1 AND is_latest = TRUE
-        """, name)
+        await conn.execute(
+            "UPDATE templates SET download_count = COALESCE(download_count, 0) + 1 WHERE name = $1",
+            clean_name,
+        )
+        await conn.execute(
+            "UPDATE downloads SET download_count = download_count + 1 WHERE name = $1 AND is_latest = TRUE",
+            clean_name,
+        )
+
 
 async def get_download_stats() -> list:
-    """Returns download statistics for all templates."""
     pool = await get_pool()
-    if not pool: return []
+    if not pool:
+        return []
     async with pool.acquire() as conn:
-        return await conn.fetch("""
+        return await conn.fetch(
+            """
             SELECT name, version, download_count, release_date, is_latest
-            FROM downloads 
+            FROM downloads
             WHERE is_active = TRUE
             ORDER BY name, release_date DESC
-        """)
+            """
+        )
+
 
 async def get_download_versions(name: str) -> list:
-    """Returns all versions of a specific download."""
     pool = await get_pool()
-    if not pool: return []
+    if not pool:
+        return []
     async with pool.acquire() as conn:
-        return await conn.fetch("""
-            SELECT version, download_count, release_date, changelog, is_latest 
-            FROM downloads 
+        return await conn.fetch(
+            """
+            SELECT version, download_count, release_date, changelog, is_latest
+            FROM downloads
             WHERE name = $1 AND is_active = TRUE
             ORDER BY release_date DESC
-        """, name)
+            """,
+            name.strip().lower(),
+        )
+
 
 async def get_total_downloads() -> int:
-    """Returns total downloads across all templates."""
     pool = await get_pool()
-    if not pool: return 0
+    if not pool:
+        return 0
     async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT COALESCE(SUM(download_count), 0) FROM downloads WHERE is_active = TRUE") or 0
-
+        total = await conn.fetchval(
+            "SELECT COALESCE(SUM(download_count), 0) FROM templates"
+        )
+        return total or 0
+        
 # ================= AI ASSISTANT DATA (NEW) =================
 
 async def get_user_analysis_data(chat_id: int, user_id: int) -> dict:
