@@ -2034,82 +2034,53 @@ async def deliver_warning_notice(
 ):
     """
     If private_warnings is enabled for the group:
-      - Sends the warning privately to the target user (protected HTML widget / DM)
-      - Sends a copy with admin action buttons to ADMIN_USER_IDS so admins can read & manage it
-      - Never exposes the warning to everyone in the group
+      - Sends an ephemeral warning INSIDE the group visible ONLY to the warned user
+      - Sends an ephemeral copy with Cancel/Unmute buttons INSIDE the group visible ONLY to group admins
+      - Sends nothing to private DMs and hides the warning from all other members
     Otherwise posts publicly in the group as before.
     """
     if not settings.get("private_warnings", False):
         await context.bot.send_message(
-            chat_id=chat.id, text=caption_html,
-            reply_markup=admin_markup, parse_mode=ParseMode.HTML,
+            chat_id=chat.id,
+            text=caption_html,
+            reply_markup=admin_markup,
+            parse_mode=ParseMode.HTML,
         )
         return
 
-    # 1. Notify the warned user privately via HTML Widget (Bot API 10.4) or protected DM
-    from modules.content.file_delivery import send_private_widget
-    safe_group = html.escape(chat.title or str(chat.id))
-    safe_reason = html.escape(reason)
-    warn_widget = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><style>
-*{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif}}
-body{{padding:12px;background:#18181b;color:#fafafa}}
-.box{{border-radius:12px;padding:12px;background:#27272a;border-left:4px solid #f59e0b}}
-h3{{font-size:15px;margin-bottom:6px;color:#fbbf24}}
-p{{font-size:13px;line-height:1.45;color:#e4e4e7;margin-bottom:4px}}
-.sub{{font-size:11.5px;color:#a1a1aa;margin-top:6px}}
-</style></head><body>
-<div class="box">
-  <h3>⚠️ Warning ({warn_count}/3) — {safe_group}</h3>
-  <p><b>Reason:</b> {safe_reason}</p>
-  <p class="sub">Only you and group admins can see this notice.</p>
-</div></body></html>"""
-
-    dm_sent = False
-    try:
-        await send_private_widget(
-            context.bot,
-            target_user_id,
-            warn_widget,
-            fallback_text=f"⚠️ <b>Private Warning in {safe_group}</b>\n{caption_html}",
-            height=160,
-        )
-        dm_sent = True
-    except TelegramError:
-        dm_sent = False
-
-    # 2. Let admins read & override (Cancel / Unmute) in private chat
-    admin_copy = (
-        f"🛡 <b>Private Warning Log ({safe_group})</b>\n"
-        f"{caption_html}\n"
-        f"• <b>User DM:</b> {'✅ Delivered' if dm_sent else '❌ User has not started bot'}"
+    # 1. Show warning inside the group ONLY to the warned user
+    user_notice = (
+        f"⚠️ <b>Warning ({warn_count}/3)</b>\n"
+        f"• <b>Reason:</b> {html.escape(reason)}\n"
+        f"<i>Only you and group admins can see this message.</i>"
     )
-    for admin_id in ADMIN_USER_IDS:
+    try:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=user_notice,
+            parse_mode=ParseMode.HTML,
+            api_kwargs={"receiver_user_id": target_user_id},
+        )
+    except TelegramError as e:
+        logger.warning("Ephemeral warning to user %s failed: %s", target_user_id, e)
+
+    # 2. Show warning + action buttons inside the group ONLY to group admins
+    admin_ids = set(await get_admin_ids(chat, context)) | set(ADMIN_USER_IDS)
+    admin_ids.discard(context.bot.id)
+    admin_ids.discard(target_user_id)
+
+    admin_notice = f"🛡 <b>Private Group Warning</b>\n{caption_html}"
+    for admin_id in admin_ids:
         try:
             await context.bot.send_message(
-                chat_id=admin_id, text=admin_copy,
-                reply_markup=admin_markup, parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
-
-    # 3. If user couldn't be DMed, drop a short self-deleting nudge in the group
-    if not dm_sent:
-        try:
-            temp = await context.bot.send_message(
                 chat_id=chat.id,
-                text=f"⚠️ <a href='tg://user?id={target_user_id}'>User</a>, your message violated group rules (Warn {warn_count}/3). Start the bot in DM to view details.",
+                text=admin_notice,
+                reply_markup=admin_markup,
                 parse_mode=ParseMode.HTML,
+                api_kwargs={"receiver_user_id": admin_id},
             )
-            async def _auto_del(cid, mid):
-                await asyncio.sleep(10)
-                try:
-                    await context.bot.delete_message(cid, mid)
-                except TelegramError:
-                    pass
-            asyncio.create_task(_auto_del(chat.id, temp.message_id))
-        except TelegramError:
-            pass
+        except TelegramError as e:
+            logger.debug("Ephemeral admin warning to %s skipped: %s", admin_id, e)
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- FIX 1: Check for Message OR Edited Message ---
     # This allows the bot to check text even if the user edits it later.
