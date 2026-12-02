@@ -5,7 +5,7 @@ from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode, ChatAction
 from telegram.error import TelegramError
-from config import CHANNEL_DATA, SYSTEM_BOT_IDS, TOKEN, FILE_PATH
+from config import CHANNEL_DATA, SYSTEM_BOT_IDS, TOKEN, FILE_PATH, JOIN_IMAGE, STICKER_ID
 import database as db
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,31 @@ body{{padding:14px;background:#0f172a;color:#f8fafc}}
 </div></body></html>"""
 
 
+async def _deliver_default_file(bot, chat_id: int, first_name: str):
+    """Fallback delivery matching the old bot.py behavior (sticker + greeting + FILE_PATH)."""
+    try:
+        await bot.send_sticker(chat_id=chat_id, sticker=STICKER_ID)
+    except Exception:
+        pass
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"👋 Hello {html.escape(first_name)}!\n✨ Your theme is now ready...",
+        parse_mode=ParseMode.HTML,
+    )
+
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+        await bot.send_document(chat_id=chat_id, document=FILE_PATH)
+    except TelegramError as e:
+        logger.error("Default FILE_PATH send error: %s", e)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"📦 <b>Download Ready</b>\n<a href='{FILE_PATH}'>Click here to download</a>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 async def check_user_subscription(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, list[str]]:
     """Returns (is_subscribed, missing_channel_urls)."""
     missing = []
@@ -102,70 +127,73 @@ async def check_user_subscription(context: ContextTypes.DEFAULT_TYPE, user_id: i
 
 
 async def send_join_message(update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str = None):
-    """Sends a message asking the user to join required channels."""
-    user = update.effective_user
+    """Sends the JOIN_IMAGE join prompt (defaults to 'default' if no file name given)."""
+    target_file = (file_id or "default").strip().lower()
     buttons = [
         [InlineKeyboardButton(f"📢 Join Channel {i + 1}", url=url)]
         for i, (_, url) in enumerate(CHANNEL_DATA.items())
     ]
-    cb_data = f"verify_{file_id}" if file_id else "verify_general"
-    buttons.append([InlineKeyboardButton("✅ I Have Joined", callback_data=cb_data)])
+    buttons.append([InlineKeyboardButton("✅ Done!!!", callback_data=f"verify_{target_file}")])
     markup = InlineKeyboardMarkup(buttons)
 
-    text = (
-        f"Hello <b>{html.escape(user.first_name)}</b>!\n\n"
-        "To access files, join our official channels below and tap <b>I Have Joined</b>."
+    caption = (
+        "💡 Join All Channels & Groups To Download the Latest Plus UI Blogger Template!!!\n"
+        "After joining, press ✅ Done!!!"
     )
-    if update.callback_query:
-        await update.callback_query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
-    else:
-        await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+    if update.callback_query and update.callback_query.message:
+        try:
+            await update.callback_query.message.edit_caption(caption=caption, reply_markup=markup)
+        except TelegramError:
+            await update.callback_query.message.reply_photo(photo=JOIN_IMAGE, caption=caption, reply_markup=markup)
+    elif update.message:
+        try:
+            await update.message.reply_photo(photo=JOIN_IMAGE, caption=caption, reply_markup=markup)
+        except TelegramError:
+            await update.message.reply_text(caption, reply_markup=markup)
 
 
 async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles the verify button press without double-answering."""
+    """Verifies channel membership and delivers the requested or default file."""
     query = update.callback_query
     user = update.effective_user
 
-    is_subscribed, _ = await check_user_subscription(context, user.id)
+    is_subscribed, missing = await check_user_subscription(context, user.id)
     if not is_subscribed:
-        await query.answer("❌ You have not joined all required channels yet!", show_alert=True)
+        names = ", ".join(u.rstrip("/").split("/")[-1] for u in missing)
+        await query.answer(f"⚠️ Please join all required channels first: {names}", show_alert=True)
         return
 
     await query.answer("✅ Verified!")
+    if query.message:
+        try:
+            await query.message.delete()
+        except TelegramError:
+            pass
+
     parts = query.data.split("_", 1)
-    file_name = parts[1] if len(parts) > 1 and parts[1] != "general" else None
-
-    await query.edit_message_text("✅ <b>Verification Successful!</b> Preparing your file...", parse_mode=ParseMode.HTML)
-    if file_name:
-        await deliver_file(update, context, file_name)
+    file_name = parts[1] if len(parts) > 1 and parts[1] != "general" else "default"
+    await deliver_file(update, context, file_name)
 
 
-async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, template_name: str):
-    """Sends a protected HTML Download Card widget + the actual file."""
+async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, template_name: str = "default"):
+    """
+    Delivers the requested template from DB with a protected HTML Download Card.
+    If no proper name is given or the name isn't found in DB, falls back to the
+    'default' DB template or FILE_PATH + STICKER_ID.
+    """
     chat_id = update.effective_chat.id
+    first_name = update.effective_user.first_name if update.effective_user else "there"
     name = (template_name or "default").strip().lower()
 
     template = await db.get_template(name)
+
     if not template:
-        all_tpls = await db.get_all_templates()
-        if name == "default" and all_tpls:
-            name = all_tpls[0]["name"]
-            template = await db.get_template(name)
-        elif name == "default" and FILE_PATH:
-            await context.bot.send_message(
-                chat_id,
-                f"📦 <b>Download Ready</b>\n<a href='{FILE_PATH}'>Click here to download</a>",
-                parse_mode=ParseMode.HTML,
-                protect_content=True,
-            )
-            return
-        else:
-            avail = ", ".join(f"<code>{html.escape(t['name'])}</code>" for t in all_tpls[:10])
-            msg = f"❌ File <code>{html.escape(name)}</code> not found."
-            if avail:
-                msg += f"\n\n📂 Available files: {avail}"
-            await context.bot.send_message(chat_id, msg, parse_mode=ParseMode.HTML)
+        if name != "default":
+            name = "default"
+            template = await db.get_template("default")
+        if not template:
+            await _deliver_default_file(context.bot, chat_id, first_name)
             return
 
     versions = await db.get_download_versions(name)
@@ -200,11 +228,11 @@ async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, templ
         await db.increment_download_count(name)
     except Exception as e:
         logger.error("Error delivering file %s: %s", name, e)
-        await context.bot.send_message(chat_id, f"❌ Could not deliver file: {e}")
+        await _deliver_default_file(context.bot, chat_id, first_name)
 
 
 async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles /getfile <name> in private chat."""
+    """Handles /getfile [name] in private chat (or links to DM from groups)."""
     if update.effective_chat.type != "private":
         bot_user = context.bot.username
         name = context.args[0].lower() if context.args else "default"
