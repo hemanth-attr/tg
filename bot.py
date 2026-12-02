@@ -37,7 +37,25 @@ from modules.community.achievements import check_and_award_achievements
 from modules.community.leaderboards import top_command, top_callback
 from modules.community.welcome import process_welcome_leave
 from modules.content.rss_automation import check_rss_feeds
-from modules.content.file_delivery import verify_callback, getfile_command, send_join_message, upload_command, dlstats_command
+from modules.content.file_delivery import (
+    verify_callback,
+    file_manager_callback,
+    handle_private_file_upload,
+    handle_file_manager_text,
+    files_command,
+    channels_command,
+    addchannel_command,
+    delchannel_command,
+    getfile_command,
+    testfile_command,
+    setdefault_command,
+    delfile_command,
+    send_join_message,
+    upload_command,
+    dlstats_command,
+    deliver_file,
+    check_user_subscription,
+)
 from modules.content.broadcast import broadcast_command
 from modules.admin.ai_assistant import ask_command
 from modules.admin.miniapp_api import (
@@ -1438,8 +1456,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 1. Deep-Linked File Download: ?start=getfile_<template_name>
     if payload.startswith("getfile_"):
         template_name = payload.split("_", 1)[1].lower()
-        from modules.content.file_delivery import check_user_subscription, deliver_file
-        is_sub, _ = await check_user_subscription(context, update.effective_user.id)
+        is_sub, _ = await check_user_subscription(context, update.effective_user.id, template_name)
         if is_sub:
             await deliver_file(update, context, template_name)
         else:
@@ -1457,8 +1474,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
-    # 3. Default Start -> deliver default file flow
-    await send_join_message(update, context, "default")
+
+    # 3. Default Start -> deliver immediately if subscribed (or force-sub off), else show join gate
+    default_name = await db.get_default_file_name()
+    is_sub, _ = await check_user_subscription(context, update.effective_user.id, default_name)
+    if is_sub:
+        await deliver_file(update, context, default_name)
+    else:
+        await send_join_message(update, context, default_name)
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1893,6 +1916,7 @@ async def reply_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("awaiting_support", None)
+    context.user_data.pop("fm_state", None)
     await update.message.reply_text("✅ Cancelled.")
 
 # --- UPDATED PRIVATE REACTION HANDLER ---
@@ -1908,6 +1932,9 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
 
     text = update.message.text.strip()
     if text.startswith('/'):
+        return
+    # Let active /files or /channels wizard consume admin text/forwarded input first
+    if await handle_file_manager_text(update, context):
         return
 
     user = update.effective_user
@@ -2279,7 +2306,8 @@ def telegram_webhook():
 async def setup_bot_application():
     global ML_MODEL, TFIDF_VECTORIZER
     
-    await db.setup_database() 
+    await db.setup_database()
+    await db.seed_required_channels(CHANNEL_DATA)
 
     try:
         TFIDF_VECTORIZER, ML_MODEL = await asyncio.to_thread(_load_ml_model_sync, 'models/vectorizer.joblib', 'models/model.joblib')
@@ -2295,7 +2323,15 @@ async def setup_bot_application():
         
     # ===== COMMAND HANDLERS =====
     # Core
+    
     application.add_handler(CommandHandler("replyuser", reply_user_command, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("files", files_command))
+    application.add_handler(CommandHandler("channels", channels_command))
+    application.add_handler(CommandHandler("addchannel", addchannel_command))
+    application.add_handler(CommandHandler("delchannel", delchannel_command))
+    application.add_handler(CommandHandler("testfile", testfile_command))
+    application.add_handler(CommandHandler("setdefault", setdefault_command))
+    application.add_handler(CommandHandler("delfile", delfile_command))
     application.add_handler(CommandHandler("cancel", cancel_command, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
@@ -2372,12 +2408,17 @@ async def setup_bot_application():
     application.add_handler(CommandHandler("dlstats", dlstats_command))
 
     # ===== CALLBACK QUERY HANDLERS =====
+    application.add_handler(CallbackQueryHandler(file_manager_callback, pattern=r"^fm:"))
     application.add_handler(CallbackQueryHandler(dashboard_callback, pattern="^(dash_|noop).*$"))
     application.add_handler(CallbackQueryHandler(top_callback, pattern=r"^top:"))
     application.add_handler(CallbackQueryHandler(verify_callback, pattern=r"^verify_"))
     application.add_handler(CallbackQueryHandler(button, pattern="^(ntf_sel_.*|cancel_warn:.*|unmute:.*|unban:.*|rep_.*|mod_hist:.*)$")) 
     
     # ===== MESSAGE HANDLERS =====
+    application.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & (filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.AUDIO),
+        handle_private_file_upload,
+    ))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT, handle_private_reaction))
     application.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.ALL & ~filters.COMMAND), 
