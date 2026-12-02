@@ -40,7 +40,6 @@ from modules.content.rss_automation import check_rss_feeds
 from modules.content.file_delivery import verify_callback, getfile_command, send_join_message, upload_command, dlstats_command
 from modules.content.broadcast import broadcast_command
 from modules.admin.ai_assistant import ask_command
-from modules.admin.ai_assistant import ask_command
 from modules.admin.miniapp_api import (
     inbox_command,
     register_miniapp_routes,
@@ -1898,12 +1897,11 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- UPDATED PRIVATE REACTION HANDLER ---
 async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
-# --- UPDATED PRIVATE REACTION HANDLER ---
-async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Handles private messages.
-    1. Only Link -> Random SAFE emoji.
-    2. Link + Any Text -> Forces THAT text as emoji.
+    1. Active support ticket -> forwards to ADMIN_USER_IDS.
+    2. Only Link -> Random SAFE emoji.
+    3. Link + Any Text -> Forces THAT text as emoji.
     """
     if not update.message or not update.message.text:
         return
@@ -1911,6 +1909,9 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
     text = update.message.text.strip()
     if text.startswith('/'):
         return
+
+    user = update.effective_user
+
     # Forward active support ticket to admins
     if context.user_data.get("awaiting_support"):
         context.user_data["awaiting_support"] = False
@@ -1927,7 +1928,6 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
                 pass
         await update.message.reply_text("✅ Your message has been sent to support. We'll reply soon!")
         return
-    user = update.effective_user
     
     # Re-use parser logic (simplified for this handler since we need the match object too)
     link_pattern = r"(?:https?://)?(?:www\.)?t\.me/(?:c/)?(\d+|[\w\d_]+)/(\d+)"
@@ -2274,11 +2274,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_spam("no username", spam_action="delete_warn")
         return
 
-# Per-group username requirement (uses DB setting instead of global constant)
-    if settings.get("username_required", False) and not user.username:
-        await handle_spam("no username", spam_action="delete_warn")
-        return
-
     await _log_for_miniapp(current_msg, chat)
 
 # ================= Flask Routes =================
@@ -2336,8 +2331,6 @@ async def setup_bot_application():
     application.add_handler(CommandHandler("report", report_command))
     application.add_handler(CommandHandler("getfile", getfile_command))
     application.add_handler(CommandHandler("ntf", ntf_command))
-    application.add_handler(CommandHandler("id", id_command))
-    application.add_handler(CommandHandler("info", info_command))
     application.add_handler(CommandHandler("id", id_command))
     application.add_handler(CommandHandler("info", info_command))
     application.add_handler(CommandHandler("inbox", inbox_command, filters=filters.ChatType.PRIVATE))
@@ -2425,7 +2418,6 @@ async def setup_bot_application():
     application.job_queue.run_repeating(check_rss_feeds, interval=900, first=10)  # Every 15 minutes
     logger.info("Scheduled periodic warning cleanup job and RSS job.")
 
-    logger.info("Scheduled periodic warning cleanup job and RSS job.")
     register_miniapp_routes(app, application, asyncio.get_running_loop())
     
     await application.initialize()
