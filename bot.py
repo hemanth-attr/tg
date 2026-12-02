@@ -1422,19 +1422,42 @@ async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Cleanup job finished.")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Starts the file-gating process."""
-    if not update.message: return
+    """Handles deep links: ?start=getfile_<name> and ?start=support."""
+    if not update.message:
+        return
 
-    if update.effective_chat.type == ChatType.PRIVATE:
-        # Log user for broadcast AND send join message
-        await db.log_private_user(update.effective_user.id)
-        if context.args and context.args[0].startswith("getfile_"):
-            file_id = context.args[0].split('_')[1]
-            await send_join_message(update, context, file_id)
+    if update.effective_chat.type != ChatType.PRIVATE:
+        await update.message.reply_text("Welcome! Use /help to see my commands.")
+        return
+
+    await db.log_private_user(update.effective_user.id)
+    payload = context.args[0] if context.args else ""
+
+    # 1. Deep-Linked File Download: ?start=getfile_<template_name>
+    if payload.startswith("getfile_"):
+        template_name = payload.split("_", 1)[1].lower()
+        from modules.content.file_delivery import check_user_subscription, deliver_file
+        is_sub, _ = await check_user_subscription(context, update.effective_user.id)
+        if is_sub:
+            await deliver_file(update, context, template_name)
         else:
-            await send_join_message(update, context)
-    else:
-        await update.message.reply_text("Welcome! I am an anti-spam bot. Use /help to see my commands.")
+            await send_join_message(update, context, template_name)
+        return
+
+    # 2. Deep-Linked Support Flow: ?start=support
+    if payload == "support":
+        context.user_data["awaiting_support"] = True
+        await update.message.reply_text(
+            "🎧 <b>Support Mode Active</b>\n\n"
+            "Send your question or issue below (text or screenshot). "
+            "Our admin team will reply directly here.\n\n"
+            "<i>Send /cancel to exit support mode.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # 3. Default Start
+    await send_join_message(update, context)
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1848,6 +1871,30 @@ async def pin_message_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text(f"❌ Failed to pin: {e}")
 
 
+async def reply_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_USER_IDS:
+        return
+    parts = update.message.text.split(None, 2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await update.message.reply_text("Usage: `/replyuser <user_id> <message>`", parse_mode=ParseMode.MARKDOWN)
+        return
+    target_uid, reply_text = int(parts[1]), parts[2]
+    try:
+        await context.bot.send_message(
+            target_uid,
+            f"🎧 <b>Support Reply:</b>\n\n{html.escape(reply_text)}",
+            parse_mode=ParseMode.HTML,
+        )
+        await update.message.reply_text("✅ Reply delivered to user.")
+    except TelegramError as e:
+        await update.message.reply_text(f"❌ Could not message user: {e}")
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("awaiting_support", None)
+    await update.message.reply_text("✅ Cancelled.")
+
+# --- UPDATED PRIVATE REACTION HANDLER ---
+async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- UPDATED PRIVATE REACTION HANDLER ---
 async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
@@ -1860,6 +1907,22 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
 
     text = update.message.text.strip()
     if text.startswith('/'):
+        return
+    # Forward active support ticket to admins
+    if context.user_data.get("awaiting_support"):
+        context.user_data["awaiting_support"] = False
+        ticket_text = (
+            f"🎧 <b>New Support Ticket</b>\n"
+            f"• <b>User:</b> {user.mention_html()} (<code>{user.id}</code>)\n"
+            f"• <b>Message:</b>\n{html.escape(text)}\n\n"
+            f"<i>Reply using:</i> <code>/replyuser {user.id} Your answer</code>"
+        )
+        for admin_id in ADMIN_USER_IDS:
+            try:
+                await context.bot.send_message(admin_id, ticket_text, parse_mode=ParseMode.HTML)
+            except TelegramError:
+                pass
+        await update.message.reply_text("✅ Your message has been sent to support. We'll reply soon!")
         return
     user = update.effective_user
     
@@ -2176,6 +2239,8 @@ async def setup_bot_application():
         
     # ===== COMMAND HANDLERS =====
     # Core
+    application.add_handler(CommandHandler("replyuser", reply_user_command, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("cancel", cancel_command, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("report", report_command))
