@@ -65,6 +65,7 @@ SETTINGS_SCHEMA = [
     {
         "section": "Moderation & Anti-Spam",
         "fields": [
+            {"key": "private_warnings", "label": "Private Warnings (User + Admins Only)", "desc": "DM warnings privately instead of posting publicly in the group", "type": "bool"},
             {"key": "strict_mode", "label": "Strict New-User Mode", "desc": "Stricter checks on a user's first messages", "type": "bool"},
             {"key": "ml_mode", "label": "ML Spam Filter", "desc": "Use machine learning spam classifier", "type": "bool"},
             {"key": "raid_protection", "label": "Raid Protection", "desc": "Auto-lockdown during mass joins", "type": "bool"},
