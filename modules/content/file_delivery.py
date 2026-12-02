@@ -5,7 +5,7 @@ from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode, ChatAction
 from telegram.error import TelegramError
-from config import CHANNEL_DATA, TOKEN, FILE_PATH
+from config import CHANNEL_DATA, SYSTEM_BOT_IDS, TOKEN, FILE_PATH
 import database as db
 
 logger = logging.getLogger(__name__)
@@ -148,7 +148,6 @@ async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, templ
 
     template = await db.get_template(name)
     if not template:
-        # Fallback: pick the most recently uploaded template if "default" was requested
         all_tpls = await db.get_all_templates()
         if name == "default" and all_tpls:
             name = all_tpls[0]["name"]
@@ -184,7 +183,7 @@ async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, templ
     )
     await send_private_widget(context.bot, chat_id, widget_html, fallback_card, height=210)
 
-    # 2. Deliver the file itself (protected from forwarding if desired)
+    # 2. Deliver the file itself
     try:
         ftype = template["file_type"]
         fid = template["file_id"]
@@ -221,3 +220,137 @@ async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await deliver_file(update, context, template_name)
     else:
         await send_join_message(update, context, template_name)
+
+
+async def upload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Upload a file as a template with optional version and changelog.
+    Usage: /upload <name> [version] [changelog text]
+    Reply to a file/photo/video.
+    """
+    user = update.effective_user
+    chat = update.effective_chat
+    if chat.type != "private":
+        await update.message.reply_text("Please use this command in a private chat.")
+        return
+
+    if user.id not in SYSTEM_BOT_IDS:
+        return
+
+    if not update.message.reply_to_message or not (
+        update.message.reply_to_message.document
+        or update.message.reply_to_message.photo
+        or update.message.reply_to_message.video
+    ):
+        await update.message.reply_text(
+            "📦 **Upload Template**\n"
+            "Reply to a file/photo/video with:\n"
+            "`/upload <name>`\n"
+            "`/upload <name> <version>`\n"
+            "`/upload <name> <version> <changelog>`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    if not context.args:
+        await update.message.reply_text("Please provide a name: `/upload <name>`", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    name = context.args[0].lower()
+    version = context.args[1] if len(context.args) > 1 else None
+    changelog = " ".join(context.args[2:]) if len(context.args) > 2 else None
+
+    msg = update.message.reply_to_message
+
+    file_id = ""
+    file_type = ""
+    if msg.document:
+        file_id = msg.document.file_id
+        file_type = "document"
+    elif msg.photo:
+        file_id = msg.photo[-1].file_id
+        file_type = "photo"
+    elif msg.video:
+        file_id = msg.video.file_id
+        file_type = "video"
+
+    await db.add_template(name, file_id, file_type, user.id, version=version, changelog=changelog)
+
+    result = f"✅ Template `{name}` saved successfully!"
+    if version:
+        result += f"\n📦 Version: `{version}`"
+    if changelog:
+        result += f"\n📝 Changelog: {changelog}"
+
+    await update.message.reply_text(result, parse_mode=ParseMode.MARKDOWN)
+
+    if version:
+        announce_text = (
+            f"🆕 <b>New Version Available!</b>\n\n"
+            f"📦 <b>{html.escape(name.upper())}</b> v{html.escape(version)}\n"
+        )
+        if changelog:
+            announce_text += f"\n✨ <b>What's new:</b>\n{html.escape(changelog)}\n"
+
+        announce_text += "\n<i>Use the bot to download the latest version.</i>"
+
+        for channel_id in CHANNEL_DATA.keys():
+            try:
+                await context.bot.send_message(
+                    chat_id=channel_id,
+                    text=announce_text,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning("Failed to announce version to %s: %s", channel_id, e)
+
+
+async def dlstats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Shows download statistics. Admin only."""
+    user = update.effective_user
+
+    if update.effective_chat.type != "private":
+        try:
+            admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+            admin_ids = {a.user.id for a in admins}
+            if user.id not in admin_ids and user.id not in SYSTEM_BOT_IDS:
+                await update.message.reply_text("⛔ Only admins can use this command.")
+                return
+        except Exception as e:
+            logger.warning("Could not fetch admins for dlstats: %s", e)
+            if user.id not in SYSTEM_BOT_IDS:
+                return
+    elif user.id not in SYSTEM_BOT_IDS:
+        return
+
+    total = await db.get_total_downloads()
+    stats = await db.get_download_stats()
+    templates = await db.get_all_templates()
+
+    text = (
+        f"📈 <b>Download Statistics</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📦 Total Downloads: <b>{total:,}</b>\n\n"
+    )
+
+    if stats:
+        text += "<b>📊 Per Version:</b>\n"
+        current_name = ""
+        for row in stats:
+            name = row["name"]
+            if name != current_name:
+                text += f"\n📦 <b>{html.escape(name.upper())}</b>\n"
+                current_name = name
+
+            latest = " 🆕" if row["is_latest"] else ""
+            date_str = row["release_date"].strftime("%d %b %Y") if row["release_date"] else "?"
+            text += f"  v{row['version']} — {row['download_count']:,} downloads ({date_str}){latest}\n"
+    elif templates:
+        text += "<b>📂 Available Templates:</b>\n"
+        for t in templates:
+            date_str = t["uploaded_at"].strftime("%d %b %Y") if t["uploaded_at"] else "?"
+            text += f"• {html.escape(t['name'])} ({t['file_type']}) — {date_str}\n"
+    else:
+        text += "<i>No templates uploaded yet.</i>"
+
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
