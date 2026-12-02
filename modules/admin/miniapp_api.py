@@ -4,6 +4,8 @@ import hmac
 import json
 import logging
 import time
+import io
+from telegram import InputFile
 from datetime import datetime, timedelta, time as dt_time
 from urllib.parse import parse_qsl
 
@@ -320,31 +322,73 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
     def api_reply():
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
-        data = request.get_json(silent=True) or {}
+
+        is_multipart = (request.content_type or "").startswith("multipart/form-data")
+        if is_multipart:
+            data = request.form
+            media_file = request.files.get("media")
+        else:
+            data = request.get_json(silent=True) or {}
+            media_file = None
+
         chat_id = data.get("chat_id")
         chat_title = data.get("chat_title", "")
         text = (data.get("text") or "").strip()
-        reply_to_msg_id = data.get("reply_to_msg_id")
+        reply_to_msg_id = data.get("reply_to_msg_id") or None
         reply_to_preview = data.get("reply_to_preview") or None
+        use_html = str(data.get("use_html", "true")).lower() in ("1", "true", "yes")
 
-        if not chat_id or not text:
-            return jsonify({"error": "Missing chat_id or text"}), 400
+        if not chat_id or (not text and not media_file):
+            return jsonify({"error": "Provide a message or attach a file"}), 400
+
+        file_bytes = media_file.read() if media_file else None
+        filename = media_file.filename if media_file else None
+        mimetype = (media_file.mimetype or "") if media_file else ""
 
         async def _send():
-            kwargs = {"chat_id": int(chat_id), "text": text}
+            cid = int(chat_id)
+            kwargs = {"chat_id": cid}
             if reply_to_msg_id:
                 kwargs["reply_parameters"] = ReplyParameters(
                     message_id=int(reply_to_msg_id), allow_sending_without_reply=True
                 )
-            sent = await ptb_app.bot.send_message(**kwargs)
+            parse_mode = "HTML" if use_html else None
+
+            if file_bytes:
+                inp = InputFile(io.BytesIO(file_bytes), filename=filename or "file")
+                if text:
+                    kwargs["caption"] = text
+                    if parse_mode:
+                        kwargs["parse_mode"] = parse_mode
+
+                if mimetype.startswith("image/"):
+                    sent = await ptb_app.bot.send_photo(photo=inp, **kwargs)
+                    m_type = "photo"
+                elif mimetype.startswith("video/"):
+                    sent = await ptb_app.bot.send_video(video=inp, **kwargs)
+                    m_type = "video"
+                elif mimetype.startswith("audio/"):
+                    sent = await ptb_app.bot.send_audio(audio=inp, **kwargs)
+                    m_type = "audio"
+                else:
+                    sent = await ptb_app.bot.send_document(document=inp, **kwargs)
+                    m_type = f"file: {filename or 'document'}"
+            else:
+                kwargs["text"] = text
+                if parse_mode:
+                    kwargs["parse_mode"] = parse_mode
+                sent = await ptb_app.bot.send_message(**kwargs)
+                m_type = None
+
             await db.save_group_message(
-                chat_id=int(chat_id),
-                chat_title=chat_title or str(chat_id),
+                chat_id=cid,
+                chat_title=chat_title or str(cid),
                 msg_id=sent.message_id,
                 user_id=ptb_app.bot.id,
                 sender_name="Bot (You)",
                 username=ptb_app.bot.username,
                 text=text,
+                media_type=m_type,
                 reply_to_msg_id=int(reply_to_msg_id) if reply_to_msg_id else None,
                 reply_to_preview=reply_to_preview,
                 is_bot=True,
@@ -352,7 +396,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             return sent.message_id
 
         try:
-            return jsonify({"ok": True, "msg_id": run_async(_send())})
+            return jsonify({"ok": True, "msg_id": run_async(_send(), timeout=30)})
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
 
@@ -363,11 +407,15 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         data = request.get_json(silent=True) or {}
         chat_id, msg_id = data.get("chat_id"), data.get("msg_id")
         new_text = (data.get("text") or "").strip()
+        use_html = str(data.get("use_html", "true")).lower() in ("1", "true", "yes")
         if not chat_id or not msg_id or not new_text:
             return jsonify({"error": "Missing parameters"}), 400
 
         async def _edit():
-            await ptb_app.bot.edit_message_text(chat_id=int(chat_id), message_id=int(msg_id), text=new_text)
+            kwargs = {"chat_id": int(chat_id), "message_id": int(msg_id), "text": new_text}
+            if use_html:
+                kwargs["parse_mode"] = "HTML"
+            await ptb_app.bot.edit_message_text(**kwargs)
             await db.update_logged_message_text(int(chat_id), int(msg_id), new_text)
 
         try:
@@ -375,7 +423,6 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             return jsonify({"ok": True})
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
-
     @flask_app.route("/api/react", methods=["POST"])
     def api_react():
         if not require_admin():
@@ -973,6 +1020,21 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     font-size: 11px; font-weight: 600; padding: 4px 0; cursor: pointer;
   }
   .nav-btn.active { color: var(--accent); }
+
+  .fmt-bar {
+    display: flex; align-items: center; gap: 5px; padding: 6px 12px 0;
+    background: var(--card); border-top: 1px solid var(--border); overflow-x: auto;
+  }
+  .fmt-btn {
+    border: 1px solid var(--border); background: var(--sec-bg); color: var(--text);
+    border-radius: 8px; padding: 4px 9px; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+  }
+  #mediaPreview {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 12px; background: var(--accent-soft); font-size: 12.5px;
+  }
+  #mediaPreview.show { display: flex; }
+  #mediaThumb { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; display: none; }
 </style>
 </head>
 <body>
@@ -1017,8 +1079,27 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="composer">
-      <textarea id="replyInput" rows="1" placeholder="Message group as bot..."></textarea>
+    <div id="mediaPreview">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <img id="mediaThumb" alt="" />
+        <span id="mediaName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+      </div>
+      <button class="qa-btn" onclick="clearMedia()">✕</button>
+    </div>
+
+    <div class="fmt-bar">
+      <button class="fmt-btn" onclick="wrapTag('<b>','</b>')">B</button>
+      <button class="fmt-btn" onclick="wrapTag('<i>','</i>')"><i>I</i></button>
+      <button class="fmt-btn" onclick="wrapTag('<u>','</u>')"><u>U</u></button>
+      <button class="fmt-btn" onclick="wrapTag('<code>','</code>')">&lt;/&gt;</button>
+      <button class="fmt-btn" onclick="wrapTag('<tg-spoiler>','</tg-spoiler>')">Spoiler</button>
+      <button class="fmt-btn" onclick="insertLink()">🔗 Link</button>
+    </div>
+
+    <div class="composer" style="border-top:none;">
+      <input type="file" id="mediaInput" style="display:none" accept="image/*,video/*,audio/*,.pdf,.zip,.txt,.doc,.docx" onchange="onMediaPicked(this)" />
+      <button class="icon-btn" title="Attach image or file" onclick="$('mediaInput').click()">📎</button>
+      <textarea id="replyInput" rows="1" placeholder="Message or caption (HTML supported)..."></textarea>
       <button id="sendBtn" class="btn">Send</button>
     </div>
   </section>
@@ -1296,24 +1377,85 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     document.querySelectorAll(".msg").forEach(x => x.classList.remove("selected"));
   }
 
+  let pendingFile = null;
+
+  function wrapTag(open, close) {
+    const el = $("replyInput");
+    const s = el.selectionStart, e = el.selectionEnd;
+    const sel = el.value.slice(s, e) || "text";
+    el.value = el.value.slice(0, s) + open + sel + close + el.value.slice(e);
+    el.focus();
+    el.setSelectionRange(s + open.length, s + open.length + sel.length);
+  }
+
+  function insertLink() {
+    const url = prompt("Enter URL (https://...):");
+    if (!url) return;
+    wrapTag(`<a href="${url.trim()}">`, "</a>");
+  }
+
+  function onMediaPicked(input) {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    pendingFile = file;
+    $("mediaName").textContent = `${file.name} (${(file.size / 1024).toFixed(0)} KB)`;
+    const thumb = $("mediaThumb");
+    if (file.type.startsWith("image/")) {
+      thumb.src = URL.createObjectURL(file);
+      thumb.style.display = "block";
+    } else {
+      thumb.style.display = "none";
+    }
+    $("mediaPreview").classList.add("show");
+  }
+
+  function clearMedia() {
+    pendingFile = null;
+    $("mediaInput").value = "";
+    $("mediaThumb").style.display = "none";
+    $("mediaPreview").classList.remove("show");
+  }
+
   async function submitAction() {
     const text = $("replyInput").value.trim();
-    if (!text || !activeChatId) return;
+    if ((!text && !pendingFile) || !activeChatId) return;
     $("sendBtn").disabled = true;
     try {
-      const url = editMode ? "/api/edit" : "/api/reply";
-      const body = editMode
-        ? { chat_id: activeChatId, msg_id: selectedMsg.msg_id, text }
-        : { chat_id: activeChatId, chat_title: activeChatTitle, text, reply_to_msg_id: selectedMsg?.msg_id || null, reply_to_preview: selectedMsg?.preview || null };
-      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+      let res;
+      if (editMode && selectedMsg) {
+        res = await fetch("/api/edit", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ chat_id: activeChatId, msg_id: selectedMsg.msg_id, text, use_html: true })
+        });
+      } else {
+        const fd = new FormData();
+        fd.append("chat_id", activeChatId);
+        fd.append("chat_title", activeChatTitle);
+        fd.append("text", text);
+        fd.append("use_html", "true");
+        if (selectedMsg?.msg_id) fd.append("reply_to_msg_id", selectedMsg.msg_id);
+        if (selectedMsg?.preview) fd.append("reply_to_preview", selectedMsg.preview);
+        if (pendingFile) fd.append("media", pendingFile);
+
+        // Omit Content-Type so the browser sets multipart/form-data boundary automatically
+        res = await fetch("/api/reply", {
+          method: "POST",
+          headers: { "X-Telegram-Init-Data": tg.initData || "" },
+          body: fd
+        });
+      }
       const out = await res.json();
       if (!res.ok) return showToast(out.error || "Failed", true);
       $("replyInput").value = "";
+      clearMedia();
       clearSelection();
       lastRenderedSig = "";
       showToast(editMode ? "Updated" : "Sent");
       await loadMessages(true);
-    } finally { $("sendBtn").disabled = false; }
+    } finally {
+      $("sendBtn").disabled = false;
+    }
   }
 
   async function quickReact(emoji) {
