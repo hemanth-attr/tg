@@ -1457,9 +1457,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
-
     # 3. Default Start -> deliver default file flow
-  await send_join_message(update, context, "default")
+    await send_join_message(update, context, "default")
+
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
