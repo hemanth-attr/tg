@@ -1,11 +1,12 @@
 import asyncio
 import hashlib
 import hmac
+import html
+import io
 import json
 import logging
+import re
 import time
-import io
-from telegram import InputFile
 from datetime import datetime, timedelta, time as dt_time
 from urllib.parse import parse_qsl
 
@@ -16,12 +17,14 @@ from telegram import (
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     WebAppInfo,
     MenuButtonWebApp,
     ReplyParameters,
     ReactionTypeEmoji,
     ReactionTypeCustomEmoji,
 )
+from telegram.constants import ParseMode, ChatAction
 from telegram.ext import ContextTypes
 from telegram.error import TelegramError
 
@@ -41,9 +44,10 @@ except ImportError:
     ]
 
 import database as db
-from config import TOKEN, ADMIN_USER_IDS, WEBHOOK_URL, CHANNEL_DATA
+from config import TOKEN, ADMIN_USER_IDS, WEBHOOK_URL, CHANNEL_DATA, JOIN_IMAGE, FILE_PATH
 from modules.admin.audit import log_action, get_audit_logs
 from modules.admin.ai_assistant import _calculate_trust_score
+from modules.content.file_delivery import send_private_widget, _build_download_widget_html
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +63,15 @@ def _prioritize_emojis(emojis: list[str]) -> list[str]:
     return pref + rest
 
 
-# Add, remove, or reorder group settings here. The Mini App UI builds itself
-# automatically from this list. Supported types: bool, select, int, textarea.
+def _slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", (name or "").strip().lower().replace(" ", "_"))[:32]
+
+
 SETTINGS_SCHEMA = [
     {
         "section": "Moderation & Anti-Spam",
         "fields": [
-            {"key": "private_warnings", "label": "Private Warnings (User + Admins Only)", "desc": "DM warnings privately instead of posting publicly in the group", "type": "bool"},
+            {"key": "private_warnings", "label": "Private Warnings (User + Admins Only)", "desc": "Show warnings privately instead of publicly in the group", "type": "bool"},
             {"key": "strict_mode", "label": "Strict New-User Mode", "desc": "Stricter checks on a user's first messages", "type": "bool"},
             {"key": "ml_mode", "label": "ML Spam Filter", "desc": "Use machine learning spam classifier", "type": "bool"},
             {"key": "raid_protection", "label": "Raid Protection", "desc": "Auto-lockdown during mass joins", "type": "bool"},
@@ -211,6 +217,103 @@ def _parse_inline_buttons(raw: str) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+async def _announce_template_to_channels(bot: Bot, tpl: dict) -> tuple[int, int]:
+    """Announces a template release with a deep-link download button to all active DB channels."""
+    channels = await db.get_required_channels(active_only=True)
+    if not channels:
+        return 0, 0
+    ver = tpl.get("version") or "1.0"
+    changelog = tpl.get("changelog") or ""
+    note = (
+        f"🆕 <b>New Release Available!</b>\n\n"
+        f"📦 <b>{html.escape(tpl['name'].upper())}</b> v{html.escape(ver)}\n"
+    )
+    if changelog:
+        note += f"\n✨ <b>What's new:</b>\n{html.escape(changelog)}\n"
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{bot.username}?start=getfile_{tpl['name']}")]
+    ])
+    sent = 0
+    for ch in channels:
+        try:
+            await bot.send_message(chat_id=ch["chat_id"], text=note, reply_markup=kb, parse_mode=ParseMode.HTML)
+            sent += 1
+        except TelegramError as e:
+            logger.warning("Channel announce failed for %s: %s", ch["chat_id"], e)
+    return sent, len(channels)
+
+
+async def _send_test_delivery_to_admin(bot: Bot, admin_id: int, name: str):
+    """Sends a test delivery (card + file/URL) directly to the admin's DM without incrementing stats."""
+    tpl = await db.get_template(name)
+    if not tpl:
+        raise ValueError(f"Template '{name}' not found")
+
+    ver = tpl.get("version") or "1.0"
+    changelog = tpl.get("changelog") or tpl.get("description") or "Verified release."
+    dl_count = tpl.get("download_count") or 0
+
+    widget_html = _build_download_widget_html(tpl["name"], ver, dl_count, changelog)
+    fallback_card = (
+        f"🧪 <b>[TEST DELIVERY]</b>\n"
+        f"📦 <b>{html.escape(tpl['name'].upper())}</b> (v{html.escape(ver)})\n"
+        f"📝 {html.escape(changelog)}\n"
+        f"📥 Downloads: <code>{dl_count:,}</code>"
+    )
+    await send_private_widget(bot, admin_id, widget_html, fallback_card, height=210)
+
+    ftype = tpl.get("file_type") or "document"
+    fid = tpl.get("file_id")
+    furl = tpl.get("file_url")
+    caption = f"🧪 [TEST] {tpl['name']} (v{ver})"
+
+    if ftype == "url" or (not fid and furl):
+        try:
+            await bot.send_chat_action(chat_id=admin_id, action=ChatAction.UPLOAD_DOCUMENT)
+            await bot.send_document(chat_id=admin_id, document=furl, caption=caption)
+        except TelegramError:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬇️ Download File", url=furl)]])
+            await bot.send_message(
+                chat_id=admin_id,
+                text=f"🧪 <b>[TEST] {html.escape(tpl['name'].upper())}</b> (v{html.escape(ver)})\nTap below to download:",
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            )
+    elif ftype == "photo":
+        await bot.send_photo(chat_id=admin_id, photo=fid, caption=caption)
+    elif ftype == "video":
+        await bot.send_video(chat_id=admin_id, video=fid, caption=caption)
+    elif ftype == "audio":
+        await bot.send_audio(chat_id=admin_id, audio=fid, caption=caption)
+    else:
+        await bot.send_document(chat_id=admin_id, document=fid, caption=caption)
+
+
+async def _send_test_gate_to_admin(bot: Bot, admin_id: int, name: str):
+    """Sends a live Join Gate preview to the admin's DM."""
+    channels = await db.get_required_channels(active_only=True)
+    buttons = [
+        [InlineKeyboardButton(f"📢 Join {ch['title'] or f'Channel {i+1}'}", url=ch["invite_url"])]
+        for i, ch in enumerate(channels)
+    ]
+    buttons.append([InlineKeyboardButton("✅ Done / Verify", callback_data=f"verify_{name}")])
+    markup = InlineKeyboardMarkup(buttons)
+
+    custom_caption = await db.get_bot_setting("join_caption")
+    caption = "🧪 <b>[TEST PREVIEW — JOIN GATE]</b>\n\n" + (
+        custom_caption
+        or f"💡 Join all required channels below to unlock <b>{html.escape(name.upper())}</b>, then press <b>✅ Done / Verify</b>."
+    )
+    try:
+        if JOIN_IMAGE:
+            await bot.send_photo(chat_id=admin_id, photo=JOIN_IMAGE, caption=caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+            return
+    except TelegramError:
+        pass
+    await bot.send_message(chat_id=admin_id, text=caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
 def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEventLoop):
     """Attaches the Mini App page and all authenticated JSON API endpoints to Flask."""
     reactions_cache: dict[int, tuple[float, dict]] = {}
@@ -231,20 +334,31 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
     def api_groups():
         if not require_admin():
             return jsonify({"error": "Unauthorized"}), 403
-        rows = run_async(db.get_recent_groups())
-        groups = [
-            {
-                "chat_id": r["chat_id"],
-                "chat_title": r["chat_title"] or str(r["chat_id"]),
-                "msg_count": r["msg_count"],
-            }
-            for r in rows
-        ]
-        channels = [
-            {"chat_id": cid, "chat_title": f"Channel: @{url.rstrip('/').split('/')[-1]}"}
-            for cid, url in CHANNEL_DATA.items()
-        ]
-        return jsonify({"groups": groups, "channels": channels})
+
+        async def _load():
+            rows = await db.get_recent_groups()
+            req_channels = await db.get_required_channels(active_only=False)
+            groups = [
+                {
+                    "chat_id": r["chat_id"],
+                    "chat_title": r["chat_title"] or str(r["chat_id"]),
+                    "msg_count": r["msg_count"],
+                }
+                for r in rows
+            ]
+            if req_channels:
+                channels = [
+                    {"chat_id": c["chat_id"], "chat_title": f"Channel: {c['title'] or c['chat_id']}"}
+                    for c in req_channels
+                ]
+            else:
+                channels = [
+                    {"chat_id": cid, "chat_title": f"Channel: @{url.rstrip('/').split('/')[-1]}"}
+                    for cid, url in CHANNEL_DATA.items()
+                ]
+            return {"groups": groups, "channels": channels}
+
+        return jsonify(run_async(_load()))
 
     @flask_app.route("/api/reactions", methods=["GET"])
     def api_reactions():
@@ -698,7 +812,299 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         except TelegramError as e:
             return jsonify({"error": str(e)}), 400
 
-    # ================= TOOLS: SCHEDULER, RSS, TEMPLATES, BROADCAST =================
+    # ================= FILE MANAGER & DYNAMIC FORCE-SUB CHANNELS =================
+
+    @flask_app.route("/api/templates", methods=["GET", "POST"])
+    def api_templates():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            async def _list():
+                rows = await db.get_all_templates(active_only=False)
+                default_file = await db.get_default_file_name()
+                force_sub = (await db.get_bot_setting("force_sub_enabled", "true")) == "true"
+                bot_user = ptb_app.bot.username or ""
+                return {
+                    "default_file": default_file,
+                    "force_sub_enabled": force_sub,
+                    "bot_username": bot_user,
+                    "fallback_url": FILE_PATH,
+                    "templates": [
+                        {
+                            "name": r["name"],
+                            "version": r.get("version") or "1.0",
+                            "changelog": r.get("changelog") or "",
+                            "file_type": r.get("file_type") or "document",
+                            "file_url": r.get("file_url") or "",
+                            "is_active": bool(r.get("is_active", True)),
+                            "require_sub": bool(r.get("require_sub", True)),
+                            "download_count": int(r.get("download_count") or 0),
+                            "is_default": r["name"] == default_file,
+                            "share_link": f"https://t.me/{bot_user}?start=getfile_{r['name']}" if bot_user else "",
+                            "uploaded_at": (r.get("updated_at") or r.get("uploaded_at")).strftime("%d %b %Y")
+                            if (r.get("updated_at") or r.get("uploaded_at")) else "",
+                        }
+                        for r in rows
+                    ],
+                }
+
+            return jsonify(run_async(_list()))
+
+        # POST: upload file OR direct URL
+        is_multipart = (request.content_type or "").startswith("multipart/form-data")
+        form = request.form if is_multipart else (request.get_json(silent=True) or {})
+        up_file = request.files.get("file") if is_multipart else None
+
+        name = _slugify(form.get("name") or "")
+        version = (form.get("version") or "1.0").strip()
+        changelog = (form.get("changelog") or "").strip() or None
+        file_url = (form.get("file_url") or "").strip() or None
+        require_sub = str(form.get("require_sub", "true")).lower() in ("1", "true", "yes")
+        set_default = str(form.get("set_default", "false")).lower() in ("1", "true", "yes")
+        announce = str(form.get("announce", "false")).lower() in ("1", "true", "yes")
+
+        if not name:
+            return jsonify({"error": "Valid file name is required (letters/numbers)"}), 400
+        if not up_file and not file_url:
+            return jsonify({"error": "Provide a file to upload OR a direct https:// URL"}), 400
+        if file_url and not up_file and not file_url.startswith(("http://", "https://")):
+            return jsonify({"error": "URL must start with http:// or https://"}), 400
+
+        file_bytes = up_file.read() if up_file else None
+        filename = (up_file.filename or f"{name}.bin") if up_file else None
+        mimetype = (up_file.mimetype or "") if up_file else ""
+        admin_id = int(admin["id"])
+
+        async def _save_template():
+            file_id = None
+            file_type = "url"
+            if file_bytes:
+                inp = InputFile(io.BytesIO(file_bytes), filename=filename)
+                cap = f"📦 Stored template: {name} v{version}"
+                if mimetype.startswith("video/"):
+                    sent = await ptb_app.bot.send_video(chat_id=admin_id, video=inp, caption=cap)
+                    file_id, file_type = sent.video.file_id, "video"
+                elif mimetype.startswith("audio/"):
+                    sent = await ptb_app.bot.send_audio(chat_id=admin_id, audio=inp, caption=cap)
+                    file_id, file_type = sent.audio.file_id, "audio"
+                else:
+                    # Send documents & archives uncompressed to preserve quality and filename
+                    sent = await ptb_app.bot.send_document(chat_id=admin_id, document=inp, caption=cap)
+                    file_id, file_type = sent.document.file_id, "document"
+
+            await db.add_template(
+                name=name,
+                file_id=file_id,
+                file_type=file_type,
+                user_id=admin_id,
+                version=version,
+                changelog=changelog,
+                file_url=file_url if not file_bytes else None,
+                require_sub=require_sub,
+            )
+
+            if set_default:
+                await db.set_default_file_name(name)
+
+            ann_msg = ""
+            if announce:
+                tpl = await db.get_template(name)
+                if tpl:
+                    sent_cnt, total_cnt = await _announce_template_to_channels(ptb_app.bot, tpl)
+                    ann_msg = f" • Announced ({sent_cnt}/{total_cnt})"
+            return f"Saved '{name}' v{version}{ann_msg}"
+
+        try:
+            msg = run_async(_save_template(), timeout=45)
+            return jsonify({"ok": True, "message": msg})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    @flask_app.route("/api/templates/action", methods=["POST"])
+    def api_template_action():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+        data = request.get_json(silent=True) or {}
+        name = _slugify(data.get("name") or "")
+        action = (data.get("action") or "").strip().lower()
+        if not name or not action:
+            return jsonify({"error": "Missing name or action"}), 400
+
+        admin_id = int(admin["id"])
+
+        async def _act():
+            if action == "set_default":
+                tpl = await db.get_template(name)
+                if not tpl:
+                    raise ValueError("Template not found")
+                await db.set_default_file_name(name)
+                return f"⭐ '{name}' is now the default file"
+
+            if action == "toggle_active":
+                tpl = await db.get_template(name)
+                if not tpl:
+                    raise ValueError("Template not found")
+                new_val = not bool(tpl.get("is_active", True))
+                await db.update_template_field(name, "is_active", new_val)
+                return f"{'✅ Enabled' if new_val else '⛔ Disabled'} '{name}'"
+
+            if action == "toggle_sub":
+                tpl = await db.get_template(name)
+                if not tpl:
+                    raise ValueError("Template not found")
+                new_val = not bool(tpl.get("require_sub", True))
+                await db.update_template_field(name, "require_sub", new_val)
+                return f"Force-Sub {'🔒 ON' if new_val else '🔓 OFF'} for '{name}'"
+
+            if action == "edit_meta":
+                ver = (data.get("version") or "1.0").strip()
+                notes = (data.get("changelog") or "").strip()
+                await db.update_template_field(name, "version", ver)
+                await db.update_template_field(name, "changelog", notes)
+                return f"Updated '{name}' to v{ver}"
+
+            if action == "test_deliver":
+                await _send_test_delivery_to_admin(ptb_app.bot, admin_id, name)
+                return f"🧪 Test file '{name}' sent to your DM"
+
+            if action == "test_gate":
+                await _send_test_gate_to_admin(ptb_app.bot, admin_id, name)
+                return f"🚪 Join Gate preview sent to your DM"
+
+            if action == "announce":
+                tpl = await db.get_template(name)
+                if not tpl:
+                    raise ValueError("Template not found")
+                sent, total = await _announce_template_to_channels(ptb_app.bot, tpl)
+                if total == 0:
+                    raise ValueError("No active channels configured to announce to")
+                return f"📢 Announced to {sent}/{total} active channels"
+
+            if action == "delete":
+                await db.delete_template(name)
+                return f"🗑 Deleted '{name}'"
+
+            raise ValueError(f"Unknown action: {action}")
+
+        try:
+            msg = run_async(_act(), timeout=30)
+            return jsonify({"ok": True, "message": msg})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    @flask_app.route("/api/channels", methods=["GET", "POST"])
+    def api_channels():
+        admin = require_admin()
+        if not admin:
+            return jsonify({"error": "Unauthorized"}), 403
+
+        if request.method == "GET":
+            async def _get():
+                rows = await db.get_required_channels(active_only=False)
+                force_sub = (await db.get_bot_setting("force_sub_enabled", "true")) == "true"
+                join_caption = await db.get_bot_setting("join_caption", "") or ""
+                return {
+                    "force_sub_enabled": force_sub,
+                    "join_caption": join_caption,
+                    "channels": [
+                        {
+                            "chat_id": r["chat_id"],
+                            "title": r["title"] or str(r["chat_id"]),
+                            "invite_url": r["invite_url"],
+                            "is_active": bool(r["is_active"]),
+                        }
+                        for r in rows
+                    ],
+                }
+
+            return jsonify(run_async(_get()))
+
+        data = request.get_json(silent=True) or {}
+        action = (data.get("action") or "").strip().lower()
+        admin_id = int(admin["id"])
+
+        async def _act():
+            if action == "toggle_global":
+                enabled = bool(data.get("enabled"))
+                await db.set_bot_setting("force_sub_enabled", "true" if enabled else "false")
+                return {"ok": True, "message": f"Global Force-Sub {'🔒 ON' if enabled else '🔓 OFF'}"}
+
+            if action == "save_caption":
+                cap = (data.get("caption") or "").strip()
+                await db.set_bot_setting("join_caption", cap)
+                return {"ok": True, "message": "Join Gate caption saved"}
+
+            if action == "add":
+                raw_target = (data.get("target") or "").strip()
+                custom_url = (data.get("invite_url") or "").strip() or None
+                if not raw_target:
+                    raise ValueError("Enter @username, t.me link, or -100... chat ID")
+
+                target: int | str = int(raw_target) if raw_target.lstrip("-").isdigit() else raw_target
+                if isinstance(target, str) and "t.me/" in target:
+                    handle = target.rstrip("/").split("/")[-1]
+                    if not handle.startswith("+"):
+                        target = f"@{handle}"
+
+                try:
+                    chat_obj = await ptb_app.bot.get_chat(target)
+                    chat_id = chat_obj.id
+                    title = chat_obj.title or chat_obj.username or str(chat_id)
+                    invite_url = custom_url or (
+                        f"https://t.me/{chat_obj.username}" if chat_obj.username else chat_obj.invite_link
+                    )
+                    if not invite_url:
+                        raise ValueError(
+                            f"Resolved '{title}' ({chat_id}), but it's private — please paste an Invite Link too."
+                        )
+                except TelegramError as e:
+                    if isinstance(target, int) and custom_url:
+                        chat_id = target
+                        title = custom_url.rstrip("/").split("/")[-1]
+                        invite_url = custom_url
+                    else:
+                        raise ValueError(f"Cannot access {raw_target}: {e}. Add the bot as Admin there first.")
+
+                await db.add_required_channel(chat_id, title, invite_url, admin_id)
+                return {"ok": True, "message": f"Added '{title}'"}
+
+            if action == "toggle":
+                cid = int(data.get("chat_id"))
+                new_state = await db.toggle_required_channel(cid)
+                return {"ok": True, "message": f"Channel {'enabled' if new_state else 'paused'}"}
+
+            if action == "delete":
+                cid = int(data.get("chat_id"))
+                await db.remove_required_channel(cid)
+                return {"ok": True, "message": "Channel removed"}
+
+            if action == "check":
+                rows = await db.get_required_channels(active_only=False)
+                results = {}
+                bot_id = ptb_app.bot.id
+                for r in rows:
+                    cid = r["chat_id"]
+                    try:
+                        m = await ptb_app.bot.get_chat_member(cid, bot_id)
+                        results[str(cid)] = {
+                            "ok": m.status in ("administrator", "creator"),
+                            "status": m.status,
+                        }
+                    except TelegramError as e:
+                        results[str(cid)] = {"ok": False, "status": str(e)}
+                return {"ok": True, "results": results, "message": "Access check complete"}
+
+            raise ValueError("Unknown channel action")
+
+        try:
+            return jsonify(run_async(_act(), timeout=25))
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+
+    # ================= TOOLS: SCHEDULER, RSS, BROADCAST =================
 
     @flask_app.route("/api/announcements", methods=["GET", "POST", "DELETE"])
     def api_announcements():
@@ -790,63 +1196,6 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         run_async(db.add_rss_feed(url, int(chat_id)))
         return jsonify({"ok": True})
 
-    @flask_app.route("/api/templates", methods=["GET", "POST"])
-    def api_templates():
-        admin = require_admin()
-        if not admin:
-            return jsonify({"error": "Unauthorized"}), 403
-
-        if request.method == "GET":
-            rows = run_async(db.get_all_templates())
-            return jsonify({
-                "templates": [
-                    {
-                        "name": r["name"],
-                        "file_type": r["file_type"],
-                        "uploaded_at": r["uploaded_at"].strftime("%d %b %Y") if r.get("uploaded_at") else "",
-                    }
-                    for r in rows
-                ]
-            })
-
-        name = (request.form.get("name") or "").strip().lower()
-        version = (request.form.get("version") or "").strip() or None
-        changelog = (request.form.get("changelog") or "").strip() or None
-        announce = str(request.form.get("announce", "false")).lower() in ("1", "true", "yes")
-        up_file = request.files.get("file")
-
-        if not name or not up_file:
-            return jsonify({"error": "Template name and file are required"}), 400
-
-        file_bytes = up_file.read()
-        filename = up_file.filename or f"{name}.bin"
-        admin_id = int(admin["id"])
-
-        async def _upload():
-            # Send to the admin's private chat to obtain a reusable Telegram file_id
-            inp = InputFile(io.BytesIO(file_bytes), filename=filename)
-            sent = await ptb_app.bot.send_document(
-                chat_id=admin_id, document=inp, caption=f"📦 Stored template: {name} {version or ''}"
-            )
-            file_id = sent.document.file_id
-            await db.add_template(name, file_id, "document", admin_id, version=version, changelog=changelog)
-
-            if announce and version:
-                note = f"🆕 <b>New Release: {name.upper()}</b> v{version}"
-                if changelog:
-                    note += f"\n\n✨ <b>Changelog:</b>\n{changelog}"
-                for ch_id in CHANNEL_DATA.keys():
-                    try:
-                        await ptb_app.bot.send_message(ch_id, note, parse_mode="HTML")
-                    except TelegramError:
-                        pass
-
-        try:
-            run_async(_upload(), timeout=30)
-            return jsonify({"ok": True})
-        except TelegramError as e:
-            return jsonify({"error": str(e)}), 400
-
     @flask_app.route("/api/broadcast", methods=["POST"])
     def api_broadcast():
         if not require_admin():
@@ -894,7 +1243,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
             analytics = await db.get_group_analytics_async(chat_id, days)
             logs = await get_audit_logs(chat_id, limit=15)
             dl_total = await db.get_total_downloads()
-            dl_rows = await db.get_download_stats()
+            tpl_rows = await db.get_all_templates(active_only=False)
             return {
                 "analytics": analytics,
                 "audit_logs": [
@@ -912,11 +1261,11 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                     "items": [
                         {
                             "name": r["name"],
-                            "version": r["version"],
-                            "count": r["download_count"],
-                            "latest": bool(r["is_latest"]),
+                            "version": r.get("version") or "1.0",
+                            "count": int(r.get("download_count") or 0),
+                            "latest": bool(r.get("is_active", True)),
                         }
-                        for r in dl_rows[:12]
+                        for r in tpl_rows[:15]
                     ],
                 },
             }
@@ -944,6 +1293,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     --accent: var(--tg-theme-button-color, #2563eb);
     --accent-text: var(--tg-theme-button-text-color, #ffffff);
     --danger: var(--tg-theme-destructive-text-color, #dc2626);
+    --ok: #16a34a;
     --border: color-mix(in srgb, var(--text) 10%, transparent);
     --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
     --radius-lg: 16px;
@@ -994,10 +1344,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     position: fixed; top: 62px; left: 50%; transform: translate(-50%, -12px);
     background: var(--text); color: var(--bg); padding: 7px 14px; border-radius: var(--radius-pill);
     font-size: 13px; font-weight: 500; opacity: 0; pointer-events: none;
-    transition: opacity 0.2s, transform 0.2s; z-index: 60; max-width: 88vw;
+    transition: opacity 0.2s, transform 0.2s; z-index: 70; max-width: 90vw;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  #toast.show { opacity: 0.95; transform: translate(-50%, 0); }
+  #toast.show { opacity: 0.96; transform: translate(-50%, 0); }
   #toast.error { background: var(--danger); color: #fff; }
 
   /* ===== Tab Panels ===== */
@@ -1010,7 +1360,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     background: var(--card); border: 1px solid var(--border);
     border-radius: var(--radius-lg); padding: 14px; display: flex; flex-direction: column; gap: 10px;
   }
-  .card-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--hint); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card-title { font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--hint); }
   .field-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 8px 0; border-top: 1px solid var(--border);
@@ -1019,6 +1370,14 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   .field-row.col { flex-direction: column; align-items: stretch; gap: 6px; }
   .field-label { font-size: 14px; font-weight: 600; }
   .field-desc { font-size: 12px; color: var(--hint); margin-top: 2px; }
+
+  /* Segmented Control */
+  .seg-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--sec-bg); padding: 4px; border-radius: var(--radius-md); }
+  .seg-btn {
+    border: none; background: transparent; color: var(--hint); padding: 7px 10px;
+    border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .seg-btn.active { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
 
   /* Toggle Switch */
   .switch { position: relative; width: 44px; height: 26px; flex-shrink: 0; }
@@ -1034,12 +1393,12 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   .switch input:checked + .slider { background: var(--accent); }
   .switch input:checked + .slider::before { transform: translateX(18px); }
 
-  input[type="text"], input[type="number"], input[type="file"], select.ctrl, textarea.ctrl {
+  input[type="text"], input[type="url"], input[type="number"], input[type="file"], select.ctrl, textarea.ctrl {
     padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--sec-bg); color: var(--text); font-size: 14px; font-family: inherit; outline: none;
   }
   input[type="number"].ctrl { width: 84px; text-align: center; }
-  textarea.ctrl { width: 100%; min-height: 68px; resize: vertical; }
+  textarea.ctrl { width: 100%; min-height: 64px; resize: vertical; }
 
   .btn {
     padding: 9px 14px; border-radius: var(--radius-pill); border: none;
@@ -1049,6 +1408,28 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   .btn:disabled { opacity: 0.45; }
   .btn.sec { background: var(--sec-bg); color: var(--text); border: 1px solid var(--border); }
   .btn.danger { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+  .btn.sm { padding: 6px 11px; font-size: 12px; }
+
+  /* File Cards */
+  .file-item {
+    border: 1px solid var(--border); border-radius: var(--radius-md);
+    padding: 11px; background: var(--sec-bg); display: flex; flex-direction: column; gap: 8px;
+  }
+  .file-item.is-def { border-color: var(--accent); background: var(--accent-soft); }
+  .file-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .file-name { font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: var(--radius-pill);
+    background: var(--card); border: 1px solid var(--border); color: var(--hint);
+  }
+  .pill.accent { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+  .pill.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+  .file-notes { font-size: 12.5px; color: var(--hint); line-height: 1.4; }
+  .file-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+
+  .chk-row { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+  .chk-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 
   /* ===== Inbox ===== */
   #messages {
@@ -1112,9 +1493,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
 
   .quick-actions { display: flex; gap: 6px; flex-wrap: wrap; }
   .qa-btn {
-    border: 1px solid var(--border); background: var(--sec-bg); color: var(--text);
-    border-radius: var(--radius-pill); padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: var(--radius-pill); padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
+  .qa-btn.accent { background: var(--accent); color: var(--accent-text); border-color: transparent; }
   .qa-btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
 
   /* Composer */
@@ -1139,29 +1521,29 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   }
   .list-item:first-of-type { border-top: none; }
 
-  /* ===== User Modal ===== */
-  #userModal {
+  /* ===== Modals ===== */
+  .modal-backdrop {
     position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: none;
     align-items: flex-end; justify-content: center; z-index: 50;
   }
-  #userModal.open { display: flex; }
+  .modal-backdrop.open { display: flex; }
   .modal-sheet {
-    width: 100%; max-width: 540px; max-height: 80dvh; overflow-y: auto;
+    width: 100%; max-width: 540px; max-height: 82dvh; overflow-y: auto;
     background: var(--card); border-radius: 20px 20px 0 0; padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
 
-  /* ===== Bottom Navigation ===== */
+  /* ===== Bottom Navigation (5 Tabs) ===== */
   nav.bottom-nav {
-    display: grid; grid-template-columns: repeat(4, 1fr);
+    display: grid; grid-template-columns: repeat(5, 1fr);
     background: var(--card); border-top: 1px solid var(--border);
-    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 2px calc(6px + env(safe-area-inset-bottom, 0px));
     z-index: 25;
   }
   .nav-btn {
     border: none; background: transparent; color: var(--hint);
     display: flex; flex-direction: column; align-items: center; gap: 3px;
-    font-size: 11px; font-weight: 600; padding: 4px 0; cursor: pointer;
+    font-size: 10.5px; font-weight: 600; padding: 4px 0; cursor: pointer;
   }
   .nav-btn.active { color: var(--accent); }
 
@@ -1259,31 +1641,106 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: SETTINGS -->
+  <!-- TAB 2: FILES & CHANNELS -->
+  <section id="tab-files" class="tab-panel">
+    <div class="scroll-panel" id="filesScroll">
+
+      <!-- Upload / Update File Card -->
+      <div class="card" id="uploadCard">
+        <div class="card-head">
+          <div class="card-title" id="uploadCardTitle">Upload / Update File</div>
+          <button class="qa-btn" id="resetUploadBtn" style="display:none;" onclick="resetUploadForm()">✕ Reset</button>
+        </div>
+
+        <div class="seg-bar">
+          <button class="seg-btn active" id="modeFileBtn" onclick="setUploadMode('file')">📎 Upload File</button>
+          <button class="seg-btn" id="modeUrlBtn" onclick="setUploadMode('url')">🔗 Direct URL</button>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input id="tplName" type="text" class="ctrl" placeholder="File slug (e.g. plusui)" style="flex:1;min-width:130px;" />
+          <input id="tplVer" type="text" class="ctrl" placeholder="v3.8.0" style="width:92px;" />
+        </div>
+
+        <div id="tplFileWrap">
+          <input id="tplFile" type="file" class="ctrl" style="width:100%;" />
+        </div>
+        <div id="tplUrlWrap" style="display:none;">
+          <input id="tplUrl" type="url" class="ctrl" style="width:100%;" placeholder="https://github.com/.../file.zip" />
+        </div>
+
+        <textarea id="tplLog" class="ctrl" style="min-height:50px;" placeholder="Changelog / release notes (optional)..."></textarea>
+
+        <div class="chk-row">
+          <label><input id="tplDefault" type="checkbox" /> ⭐ Set Default</label>
+          <label><input id="tplReqSub" type="checkbox" checked /> 🔒 Force-Sub</label>
+          <label><input id="tplAnnounce" type="checkbox" /> 📢 Announce</label>
+        </div>
+
+        <button id="tplBtn" class="btn" onclick="uploadTemplate()">📦 Save File</button>
+      </div>
+
+      <!-- Managed Files List -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title" id="filesCountTitle">Uploaded Files</div>
+          <span class="pill" id="defaultBadge">Default: —</span>
+        </div>
+        <div id="tplList" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="field-desc">Loading files...</div>
+        </div>
+      </div>
+
+      <!-- Required Channels & Force-Sub Card -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Force-Sub Channels & Groups</div>
+          <button class="qa-btn" id="checkChBtn" onclick="checkChannelsAccess()">🩺 Check Access</button>
+        </div>
+
+        <div class="field-row" style="border-top:none;padding-top:0;">
+          <div>
+            <div class="field-label">Global Force-Sub</div>
+            <div class="field-desc">Turn OFF to let everyone download freely (great for testing)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="globalForceSubToggle" onchange="toggleGlobalForceSub(this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input id="chTarget" type="text" class="ctrl" placeholder="@channel, t.me/link, or -1001234567890" />
+          <div style="display:flex;gap:6px;">
+            <input id="chInviteUrl" type="url" class="ctrl" style="flex:1;" placeholder="Invite URL (only needed for private channels)" />
+            <button id="chAddBtn" class="btn sm" onclick="addChannel()">+ Add</button>
+          </div>
+        </div>
+
+        <div id="channelsList">
+          <div class="field-desc">Loading channels...</div>
+        </div>
+
+        <div class="field-row col" style="margin-top:4px;">
+          <div class="field-label">Custom Join Gate Caption (Optional)</div>
+          <textarea id="joinCaptionInput" class="ctrl" style="min-height:52px;" placeholder="Leave blank for default caption (HTML supported)..."></textarea>
+          <button class="btn sec sm" style="align-self:flex-end;" onclick="saveJoinCaption()">💾 Save Caption</button>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- TAB 3: SETTINGS -->
   <section id="tab-settings" class="tab-panel">
     <div id="settingsContainer" class="scroll-panel">
       <div class="empty"><strong>Select a group</strong>Group settings will load here.</div>
     </div>
   </section>
 
-  <!-- TAB 3: TOOLS -->
+  <!-- TAB 4: TOOLS -->
   <section id="tab-tools" class="tab-panel">
     <div class="scroll-panel">
-      <div class="card">
-        <div class="card-title">Template / File Manager</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <input id="tplName" type="text" class="ctrl" placeholder="Template name (e.g. plusui)" style="flex:1;" />
-          <input id="tplVer" type="text" class="ctrl" placeholder="v3.8.0" style="width:96px;" />
-        </div>
-        <textarea id="tplLog" class="ctrl" style="min-height:52px;" placeholder="Optional changelog..."></textarea>
-        <input id="tplFile" type="file" class="ctrl" />
-        <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-          <input id="tplAnnounce" type="checkbox" /> Announce new version to channels
-        </label>
-        <button id="tplBtn" class="btn" onclick="uploadTemplate()">📦 Upload Template</button>
-        <div id="tplList"></div>
-      </div>
-
       <div class="card">
         <div class="card-title">Scheduled Announcements</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1318,7 +1775,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 4: STATS -->
+  <!-- TAB 5: STATS -->
   <section id="tab-stats" class="tab-panel">
     <div class="scroll-panel">
       <div class="card">
@@ -1346,7 +1803,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   </section>
 
   <!-- USER MODERATION MODAL -->
-  <div id="userModal" onclick="if(event.target===this) closeUserModal()">
+  <div id="userModal" class="modal-backdrop" onclick="if(event.target===this) closeUserModal()">
     <div class="modal-sheet">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <strong id="modalUserTitle">User Profile</strong>
@@ -1370,9 +1827,23 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- EDIT FILE METADATA MODAL -->
+  <div id="editFileModal" class="modal-backdrop" onclick="if(event.target===this) closeEditFileModal()">
+    <div class="modal-sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong id="editFileTitle">Edit File</strong>
+        <button class="icon-btn" style="width:30px;height:30px;" onclick="closeEditFileModal()">✕</button>
+      </div>
+      <input id="editFileVer" type="text" class="ctrl" placeholder="Version (e.g. 3.8.1)" />
+      <textarea id="editFileLog" class="ctrl" placeholder="Changelog / release notes..."></textarea>
+      <button class="btn" onclick="saveEditFileMeta()">💾 Save Changes</button>
+    </div>
+  </div>
+
   <!-- BOTTOM NAV -->
   <nav class="bottom-nav">
     <button class="nav-btn active" data-tab="inbox" onclick="switchTab('inbox')">💬<span>Inbox</span></button>
+    <button class="nav-btn" data-tab="files" onclick="switchTab('files')">📦<span>Files</span></button>
     <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️<span>Settings</span></button>
     <button class="nav-btn" data-tab="tools" onclick="switchTab('tools')">🛠<span>Tools</span></button>
     <button class="nav-btn" data-tab="stats" onclick="switchTab('stats')">📊<span>Stats</span></button>
@@ -1394,6 +1865,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   let selectedMsg = null, editMode = false;
   let lastRenderedSig = "", allowedReactions = { mode: "all", emojis: [] };
   let toastTimer = null;
+  let uploadMode = "file";
+  let templatesCache = [];
+  let channelHealthMap = {};
+  let editingFileName = "";
 
   const COLORS = ["#2563eb","#7c3aed","#0891b2","#059669","#d97706","#dc2626","#db2777","#4f46e5"];
   const $ = id => document.getElementById(id);
@@ -1406,7 +1881,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     const t = $("toast");
     t.textContent = msg;
     t.className = isErr ? "show error" : "show";
-    toastTimer = setTimeout(() => { t.className = ""; }, 2400);
+    toastTimer = setTimeout(() => { t.className = ""; }, 2600);
   }
   function avatarColor(seed) {
     let h = 0;
@@ -1419,6 +1894,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
     document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
     $(`tab-${tab}`).classList.add("active");
+    if (tab === "files") loadFilesAndChannels();
     if (tab === "settings") loadSettings();
     if (tab === "tools") loadTools();
     if (tab === "stats") loadStats();
@@ -1478,6 +1954,251 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     }
   }
   function toggleEmojiDrawer() { $("emojiDrawer").classList.toggle("open"); }
+
+  // ===== FILES & CHANNELS TAB =====
+  function setUploadMode(mode) {
+    uploadMode = mode;
+    $("modeFileBtn").classList.toggle("active", mode === "file");
+    $("modeUrlBtn").classList.toggle("active", mode === "url");
+    $("tplFileWrap").style.display = mode === "file" ? "block" : "none";
+    $("tplUrlWrap").style.display = mode === "url" ? "block" : "none";
+  }
+
+  function resetUploadForm() {
+    $("uploadCardTitle").textContent = "Upload / Update File";
+    $("resetUploadBtn").style.display = "none";
+    $("tplName").value = "";
+    $("tplVer").value = "";
+    $("tplLog").value = "";
+    $("tplFile").value = "";
+    $("tplUrl").value = "";
+    $("tplDefault").checked = false;
+    $("tplReqSub").checked = true;
+    $("tplAnnounce").checked = false;
+    $("tplBtn").textContent = "📦 Save File";
+  }
+
+  function startReplaceFile(name) {
+    const t = templatesCache.find(x => x.name === name);
+    if (!t) return;
+    $("uploadCardTitle").textContent = `Replace: ${t.name}`;
+    $("resetUploadBtn").style.display = "inline-block";
+    $("tplName").value = t.name;
+    $("tplVer").value = t.version || "1.0";
+    $("tplLog").value = t.changelog || "";
+    $("tplUrl").value = t.file_url || "";
+    $("tplDefault").checked = !!t.is_default;
+    $("tplReqSub").checked = !!t.require_sub;
+    $("tplBtn").textContent = `🔄 Update ${t.name}`;
+    setUploadMode(t.file_type === "url" ? "url" : "file");
+    $("filesScroll").scrollTo({ top: 0, behavior: "smooth" });
+    showToast(`Editing ${t.name} — pick new file or URL`);
+  }
+
+  async function loadFilesAndChannels() {
+    await Promise.all([loadTemplates(), loadChannels()]);
+  }
+
+  async function loadTemplates() {
+    const res = await fetch("/api/templates", { headers });
+    if (!res.ok) return;
+    const data = await res.json();
+    templatesCache = data.templates || [];
+    $("filesCountTitle").textContent = `Uploaded Files (${templatesCache.length})`;
+    $("defaultBadge").textContent = `⭐ ${data.default_file || "default"}`;
+
+    if (!templatesCache.length) {
+      $("tplList").innerHTML = `<div class="field-desc">No files in DB yet (fallback URL active). Upload your first file above.</div>`;
+      return;
+    }
+
+    $("tplList").innerHTML = templatesCache.map(t => `
+      <div class="file-item ${t.is_default ? "is-def" : ""}">
+        <div class="file-top">
+          <div>
+            <div class="file-name">
+              <span>${t.is_default ? "⭐ " : "📦 "}${esc(t.name)}</span>
+              <span class="pill accent">v${esc(t.version)}</span>
+              <span class="pill">${esc(t.file_type)}</span>
+              <span class="pill ${t.is_active ? "ok" : "danger"}">${t.is_active ? "Active" : "Off"}</span>
+              <span class="pill">${t.require_sub ? "🔒 Sub" : "🔓 Free"}</span>
+            </div>
+            <div class="field-desc" style="margin-top:4px;">📥 ${t.download_count.toLocaleString()} downloads • Updated ${esc(t.uploaded_at || "—")}</div>
+          </div>
+        </div>
+        ${t.changelog ? `<div class="file-notes">${esc(t.changelog)}</div>` : ""}
+        <div class="file-actions">
+          <button class="qa-btn accent" onclick="fileAction('${esc(t.name)}','test_deliver')">🧪 Test</button>
+          <button class="qa-btn" onclick="fileAction('${esc(t.name)}','test_gate')">🚪 Gate</button>
+          ${t.is_default ? "" : `<button class="qa-btn" onclick="fileAction('${esc(t.name)}','set_default')">⭐ Default</button>`}
+          <button class="qa-btn" onclick="copyShareLink('${esc(t.share_link)}')">📋 Link</button>
+          <button class="qa-btn" onclick="startReplaceFile('${esc(t.name)}')">🔄 Replace</button>
+          <button class="qa-btn" onclick="openEditFileModal('${esc(t.name)}')">✏️ Edit</button>
+          <button class="qa-btn" onclick="fileAction('${esc(t.name)}','toggle_sub')">${t.require_sub ? "🔓 No Sub" : "🔒 Req Sub"}</button>
+          <button class="qa-btn" onclick="fileAction('${esc(t.name)}','toggle_active')">${t.is_active ? "⏸ Disable" : "▶️ Enable"}</button>
+          <button class="qa-btn" onclick="fileAction('${esc(t.name)}','announce')">📢 Announce</button>
+          <button class="qa-btn danger" onclick="confirmDeleteFile('${esc(t.name)}')">🗑</button>
+        </div>
+      </div>
+    `).join("");
+  }
+
+  async function uploadTemplate() {
+    const name = $("tplName").value.trim();
+    if (!name) return showToast("Enter a file name", true);
+    const file = $("tplFile").files[0];
+    const url = $("tplUrl").value.trim();
+    if (uploadMode === "file" && !file) return showToast("Choose a file to upload", true);
+    if (uploadMode === "url" && !url) return showToast("Paste a direct https:// URL", true);
+
+    $("tplBtn").disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("version", $("tplVer").value.trim() || "1.0");
+      fd.append("changelog", $("tplLog").value.trim());
+      fd.append("set_default", $("tplDefault").checked ? "true" : "false");
+      fd.append("require_sub", $("tplReqSub").checked ? "true" : "false");
+      fd.append("announce", $("tplAnnounce").checked ? "true" : "false");
+      if (uploadMode === "file") fd.append("file", file);
+      else fd.append("file_url", url);
+
+      const res = await fetch("/api/templates", {
+        method: "POST",
+        headers: { "X-Telegram-Init-Data": tg.initData || "" },
+        body: fd
+      });
+      const out = await res.json();
+      if (!res.ok) return showToast(out.error || "Upload failed", true);
+      resetUploadForm();
+      showToast(out.message || "File saved");
+      loadTemplates();
+    } finally {
+      $("tplBtn").disabled = false;
+    }
+  }
+
+  async function fileAction(name, action, extra = {}) {
+    const res = await fetch("/api/templates/action", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name, action, ...extra })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Action failed", true);
+    showToast(out.message || "Done");
+    if (!["test_deliver", "test_gate", "announce"].includes(action)) {
+      loadTemplates();
+    }
+  }
+
+  function confirmDeleteFile(name) {
+    const run = () => fileAction(name, "delete");
+    if (tg.showConfirm) tg.showConfirm(`Delete file '${name}'?`, ok => ok && run());
+    else if (confirm(`Delete file '${name}'?`)) run();
+  }
+
+  function copyShareLink(link) {
+    if (!link) return showToast("No share link available", true);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(() => showToast("Share link copied!"));
+    } else {
+      prompt("Copy link:", link);
+    }
+  }
+
+  function openEditFileModal(name) {
+    const t = templatesCache.find(x => x.name === name);
+    if (!t) return;
+    editingFileName = name;
+    $("editFileTitle").textContent = `Edit ${t.name}`;
+    $("editFileVer").value = t.version || "1.0";
+    $("editFileLog").value = t.changelog || "";
+    $("editFileModal").classList.add("open");
+  }
+  function closeEditFileModal() { $("editFileModal").classList.remove("open"); }
+  async function saveEditFileMeta() {
+    if (!editingFileName) return;
+    await fileAction(editingFileName, "edit_meta", {
+      version: $("editFileVer").value.trim() || "1.0",
+      changelog: $("editFileLog").value.trim()
+    });
+    closeEditFileModal();
+  }
+
+  async function loadChannels() {
+    const res = await fetch("/api/channels", { headers });
+    if (!res.ok) return;
+    const data = await res.json();
+    $("globalForceSubToggle").checked = !!data.force_sub_enabled;
+    $("joinCaptionInput").value = data.join_caption || "";
+    const list = data.channels || [];
+
+    if (!list.length) {
+      $("channelsList").innerHTML = `<div class="field-desc">No required channels — downloads are open to everyone.</div>`;
+      return;
+    }
+
+    $("channelsList").innerHTML = list.map(c => {
+      const h = channelHealthMap[String(c.chat_id)];
+      const hBadge = h
+        ? `<span class="pill ${h.ok ? "ok" : "danger"}">${h.ok ? "✅ Admin" : "⚠️ " + esc(h.status).slice(0, 24)}</span>`
+        : "";
+      return `
+        <div class="list-item">
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:600;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <span>${esc(c.title)}</span>${hBadge}
+            </div>
+            <div class="field-desc" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <code>${c.chat_id}</code> • ${esc(c.invite_url)}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <label class="switch">
+              <input type="checkbox" ${c.is_active ? "checked" : ""} onchange="channelAction('toggle', {chat_id:${c.chat_id}})" />
+              <span class="slider"></span>
+            </label>
+            <button class="qa-btn danger" onclick="channelAction('delete', {chat_id:${c.chat_id}})">🗑</button>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function channelAction(action, payload = {}) {
+    const res = await fetch("/api/channels", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action, ...payload })
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Channel action failed", true);
+    showToast(out.message || "Updated");
+    if (action === "check" && out.results) {
+      channelHealthMap = out.results;
+    }
+    loadChannels();
+    if (["add", "delete"].includes(action)) loadGroups();
+  }
+
+  function toggleGlobalForceSub(enabled) { channelAction("toggle_global", { enabled }); }
+  function saveJoinCaption() { channelAction("save_caption", { caption: $("joinCaptionInput").value }); }
+  async function addChannel() {
+    const target = $("chTarget").value.trim();
+    const invite_url = $("chInviteUrl").value.trim();
+    if (!target) return showToast("Enter @username or chat ID", true);
+    $("chAddBtn").disabled = true;
+    try {
+      await channelAction("add", { target, invite_url });
+      $("chTarget").value = "";
+      $("chInviteUrl").value = "";
+    } finally { $("chAddBtn").disabled = false; }
+  }
+  async function checkChannelsAccess() {
+    $("checkChBtn").disabled = true;
+    try { await channelAction("check"); }
+    finally { $("checkChBtn").disabled = false; }
+  }
 
   // ===== INBOX =====
   function filterInbox() {
@@ -1724,7 +2445,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     openUserModal();
   }
 
-  // ===== SETTINGS (SCHEMA-DRIVEN + EMERGENCY LOCKDOWN) =====
+  // ===== SETTINGS =====
   async function loadSettings() {
     if (!activeChatId) return;
     const box = $("settingsContainer");
@@ -1806,44 +2527,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   }
 
   // ===== TOOLS =====
-  async function loadTemplates() {
-    const res = await fetch("/api/templates", { headers });
-    if (!res.ok) return;
-    const list = (await res.json()).templates || [];
-    $("tplList").innerHTML = list.length ? list.map(t => `
-      <div class="list-item">
-        <div><b>${esc(t.name)}</b> <span class="field-desc">(${esc(t.file_type)})</span></div>
-        <span class="time">${esc(t.uploaded_at)}</span>
-      </div>`).join("") : '<div class="field-desc">No templates uploaded yet.</div>';
-  }
-
-  async function uploadTemplate() {
-    const file = $("tplFile").files[0];
-    const name = $("tplName").value.trim();
-    if (!name || !file) return showToast("Name and file required", true);
-    $("tplBtn").disabled = true;
-    try {
-      const fd = new FormData();
-      fd.append("name", name);
-      fd.append("version", $("tplVer").value.trim());
-      fd.append("changelog", $("tplLog").value.trim());
-      fd.append("announce", $("tplAnnounce").checked ? "true" : "false");
-      fd.append("file", file);
-      const res = await fetch("/api/templates", {
-        method: "POST",
-        headers: { "X-Telegram-Init-Data": tg.initData || "" },
-        body: fd
-      });
-      const out = await res.json();
-      if (!res.ok) return showToast(out.error || "Upload failed", true);
-      $("tplName").value = ""; $("tplVer").value = ""; $("tplLog").value = ""; $("tplFile").value = "";
-      showToast("Template uploaded");
-      loadTemplates();
-    } finally { $("tplBtn").disabled = false; }
-  }
-
   async function loadTools() {
-    loadTemplates();
     const [annRes, rssRes] = await Promise.all([
       fetch("/api/announcements", { headers }),
       fetch(`/api/rss?chat_id=${activeChatId || ""}`, { headers })
@@ -1938,7 +2622,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     $("downloadsList").innerHTML = `<div class="field-desc" style="margin-bottom:6px;">Total downloads: <b>${downloads.total}</b></div>` +
       (downloads.items.length ? downloads.items.map(d => `
         <div class="list-item">
-          <div><b>${esc(d.name)}</b> v${esc(d.version)} ${d.latest ? "🆕" : ""}</div>
+          <div><b>${esc(d.name)}</b> v${esc(d.version)} ${d.latest ? "✅" : "⏸"}</div>
           <span>${d.count}</span>
         </div>`).join("") : '<div class="field-desc">No tracked downloads yet.</div>');
   }
@@ -1960,6 +2644,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     $("refreshBtn").classList.add("spinning");
     lastRenderedSig = "";
     if (activeTab === "inbox") await Promise.all([loadMessages(true), loadAllowedReactions(true)]);
+    if (activeTab === "files") await loadFilesAndChannels();
     if (activeTab === "settings") await loadSettings();
     if (activeTab === "tools") await loadTools();
     if (activeTab === "stats") await loadStats();
