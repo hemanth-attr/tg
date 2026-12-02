@@ -1193,7 +1193,10 @@ async def warn_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard = [[InlineKeyboardButton("✅ Unmute", callback_data=f"unmute:{chat.id}:{target_id}")]]
             
         reply_markup = InlineKeyboardMarkup(keyboard)
-        await update.message.reply_text(caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+        settings = await db.get_chat_settings(chat.id)
+        await deliver_warning_notice(
+            context, chat, target_id, caption, reply_markup, warn_count, reason, settings
+        )
         await log_action(chat.id, user.id, target_id, "warn", reason=reason, metadata={"warn_count": warn_count})
         await db.add_warning_history_async(chat.id, target_id, warned_by=user.id, reason=reason, action_taken="warn" if warn_count <= 2 else "mute")
         
@@ -2019,6 +2022,94 @@ async def _log_for_miniapp(msg: Message, chat: Chat):
         reply_to_preview=reply_to_preview,
         is_bot=bool(user.is_bot),
     )
+async def deliver_warning_notice(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat: Chat,
+    target_user_id: int,
+    caption_html: str,
+    admin_markup: InlineKeyboardMarkup | None,
+    warn_count: int,
+    reason: str,
+    settings: dict,
+):
+    """
+    If private_warnings is enabled for the group:
+      - Sends the warning privately to the target user (protected HTML widget / DM)
+      - Sends a copy with admin action buttons to ADMIN_USER_IDS so admins can read & manage it
+      - Never exposes the warning to everyone in the group
+    Otherwise posts publicly in the group as before.
+    """
+    if not settings.get("private_warnings", False):
+        await context.bot.send_message(
+            chat_id=chat.id, text=caption_html,
+            reply_markup=admin_markup, parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # 1. Notify the warned user privately via HTML Widget (Bot API 10.4) or protected DM
+    from modules.content.file_delivery import send_private_widget
+    safe_group = html.escape(chat.title or str(chat.id))
+    safe_reason = html.escape(reason)
+    warn_widget = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+*{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif}}
+body{{padding:12px;background:#18181b;color:#fafafa}}
+.box{{border-radius:12px;padding:12px;background:#27272a;border-left:4px solid #f59e0b}}
+h3{{font-size:15px;margin-bottom:6px;color:#fbbf24}}
+p{{font-size:13px;line-height:1.45;color:#e4e4e7;margin-bottom:4px}}
+.sub{{font-size:11.5px;color:#a1a1aa;margin-top:6px}}
+</style></head><body>
+<div class="box">
+  <h3>⚠️ Warning ({warn_count}/3) — {safe_group}</h3>
+  <p><b>Reason:</b> {safe_reason}</p>
+  <p class="sub">Only you and group admins can see this notice.</p>
+</div></body></html>"""
+
+    dm_sent = False
+    try:
+        await send_private_widget(
+            context.bot,
+            target_user_id,
+            warn_widget,
+            fallback_text=f"⚠️ <b>Private Warning in {safe_group}</b>\n{caption_html}",
+            height=160,
+        )
+        dm_sent = True
+    except TelegramError:
+        dm_sent = False
+
+    # 2. Let admins read & override (Cancel / Unmute) in private chat
+    admin_copy = (
+        f"🛡 <b>Private Warning Log ({safe_group})</b>\n"
+        f"{caption_html}\n"
+        f"• <b>User DM:</b> {'✅ Delivered' if dm_sent else '❌ User has not started bot'}"
+    )
+    for admin_id in ADMIN_USER_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id, text=admin_copy,
+                reply_markup=admin_markup, parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+
+    # 3. If user couldn't be DMed, drop a short self-deleting nudge in the group
+    if not dm_sent:
+        try:
+            temp = await context.bot.send_message(
+                chat_id=chat.id,
+                text=f"⚠️ <a href='tg://user?id={target_user_id}'>User</a>, your message violated group rules (Warn {warn_count}/3). Start the bot in DM to view details.",
+                parse_mode=ParseMode.HTML,
+            )
+            async def _auto_del(cid, mid):
+                await asyncio.sleep(10)
+                try:
+                    await context.bot.delete_message(cid, mid)
+                except TelegramError:
+                    pass
+            asyncio.create_task(_auto_del(chat.id, temp.message_id))
+        except TelegramError:
+            pass
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- FIX 1: Check for Message OR Edited Message ---
     # This allows the bot to check text even if the user edits it later.
@@ -2141,9 +2232,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
         reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
         try:
-            await context.bot.send_message(
-                chat_id=chat.id, text=caption,
-                reply_markup=reply_markup, parse_mode=ParseMode.HTML
+            await deliver_warning_notice(
+                context, chat, user.id, caption, reply_markup, warn_count, reason_text, settings
             )
             await log_action(chat.id, None, user.id, f"auto_{action_taken}", reason=reason_text, metadata={"warn_count": warn_count, "spam_action": spam_action})
             await db.add_warning_history_async(chat.id, user.id, warned_by=None, reason=reason_text, action_taken=action_taken)
