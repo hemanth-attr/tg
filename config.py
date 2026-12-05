@@ -1,15 +1,9 @@
 import os
-import re
 import logging
-from telegram.constants import MessageEntityType
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
-
-# ================= FORCE SUB CONFIG =================
-FORCE_SUB_CHANNEL_ID = os.environ.get("FORCE_SUB_CHANNEL_ID", "")
-FORCE_SUB_CHANNEL_URL = os.environ.get("FORCE_SUB_CHANNEL_URL", "https://t.me/your_channel")
 
 # ================= SPAM CONFIGURATION =================
 TOKEN = os.getenv("TOKEN")
@@ -41,8 +35,6 @@ if not ADMIN_USER_IDS:
 # Combined set for backward compatibility — used for permission checks
 SYSTEM_BOT_IDS = TELEGRAM_SYSTEM_IDS | ADMIN_USER_IDS
 
-USERNAME_REQUIRED = False
-
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
 WEBHOOK_PATH = "/botupdates"
 _DEFAULT_WEBHOOK_SECRET = "a_very_strong_random_string_12345_replace_me"
@@ -71,14 +63,6 @@ SPAM_KEYWORDS = {
     "investment", "paid group", "buy now"
 }
 SPAM_EMOJIS = {"😀", "😂", "🔥", "💯", "😍", "❤️", "🥳", "🎉", "💰", "💵", "🤑", "🤩"}
-FORMATTING_ENTITY_TYPES = {
-    MessageEntityType.BOLD, MessageEntityType.ITALIC, MessageEntityType.CODE,
-    MessageEntityType.UNDERLINE, MessageEntityType.STRIKETHROUGH, MessageEntityType.SPOILER,
-    MessageEntityType.PRE, MessageEntityType.BLOCKQUOTE
-}
-MAX_FORMATTING_ENTITIES = 5
 MAX_INITIAL_MESSAGES = 3
 FLOOD_INTERVAL = 5
 FLOOD_MESSAGE_COUNT = 3
-
-URL_FINDER_REGEX = re.compile(r'((?:https?://|www\.|t\.me/)\S+|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\S*)', re.I)

@@ -12,21 +12,24 @@ if not DATABASE_URL:
 # Global connection pool and lock
 db_pool = None
 _db_lock = Lock()
+_pool_lock = Lock()
 
 async def get_pool():
     """Initializes and returns the database connection pool."""
     global db_pool
     if db_pool is None:
-        try:
-            db_pool = await asyncpg.create_pool(
-                DATABASE_URL, 
-                command_timeout=10,
-                max_inactive_connection_lifetime=300
-            )
-            logging.info("Database connection pool created successfully.")
-        except Exception as e:
-            logging.error(f"Failed to create database pool: {e}")
-            return None
+        async with _pool_lock:
+            if db_pool is None:
+                try:
+                    db_pool = await asyncpg.create_pool(
+                        DATABASE_URL, 
+                        command_timeout=10,
+                        max_inactive_connection_lifetime=300
+                    )
+                    logging.info("Database connection pool created successfully.")
+                except Exception as e:
+                    logging.error(f"Failed to create database pool: {e}")
+                    return None
     return db_pool
 
 async def setup_database():
@@ -89,9 +92,10 @@ async def setup_database():
                 await conn.execute("""
                     CREATE TABLE IF NOT EXISTS rss_feeds (
                         id SERIAL PRIMARY KEY,
-                        feed_url TEXT UNIQUE,
+                        feed_url TEXT,
                         last_entry_id TEXT,
-                        target_chat_id BIGINT
+                        target_chat_id BIGINT,
+                        UNIQUE (feed_url, target_chat_id)
                     )
                 """)
                 
@@ -345,6 +349,14 @@ async def setup_database():
                         ADD COLUMN IF NOT EXISTS template TEXT,
                         ADD COLUMN IF NOT EXISTS include_image BOOLEAN DEFAULT FALSE
                     """)
+                    await conn.execute("""
+                        ALTER TABLE rss_feeds
+                        DROP CONSTRAINT IF EXISTS rss_feeds_feed_url_key
+                    """)
+                    await conn.execute("""
+                        CREATE UNIQUE INDEX IF NOT EXISTS idx_rss_feeds_url_chat
+                        ON rss_feeds (feed_url, target_chat_id)
+                    """)
                     logging.info("Verified 'rss_feeds' extensions.")
                 except Exception as e:
                     logging.info("Error extending rss_feeds: %s", e)
@@ -545,21 +557,21 @@ async def get_group_analytics_async(chat_id: int, days: int = 1) -> dict:
     if not pool: return {}
     async with pool.acquire() as conn:
         # Get counts for the specified time window
-        record = await conn.fetchrow(f"""
+        record = await conn.fetchrow("""
             SELECT
                 COUNT(*) FILTER (WHERE event_type = 'join') as joins,
                 COUNT(*) FILTER (WHERE event_type = 'leave') as leaves,
                 COUNT(*) FILTER (WHERE event_type = 'spam_block') as spam_blocks,
                 COUNT(*) FILTER (WHERE event_type = 'warning') as warnings
             FROM member_events
-            WHERE chat_id = $1 AND timestamp >= NOW() - INTERVAL '{days} days'
-        """, chat_id)
+            WHERE chat_id = $1 AND timestamp >= NOW() - ($2 * INTERVAL '1 day')
+        """, chat_id, days)
         
         # Total messages sent today
-        msg_today = await conn.fetchval(f"""
+        msg_today = await conn.fetchval("""
             SELECT COUNT(*) FROM member_events 
-            WHERE chat_id = $1 AND event_type = 'message' AND timestamp >= NOW() - INTERVAL '{days} days'
-        """, chat_id)
+            WHERE chat_id = $1 AND event_type = 'message' AND timestamp >= NOW() - ($2 * INTERVAL '1 day')
+        """, chat_id, days)
         
         return {
             "joins": record["joins"] if record else 0,
@@ -568,12 +580,6 @@ async def get_group_analytics_async(chat_id: int, days: int = 1) -> dict:
             "warnings": record["warnings"] if record else 0,
             "messages": msg_today or 0
         }
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO user_activity (chat_id, user_id, total_messages) VALUES ($1, $2, 1)
-            ON CONFLICT (chat_id, user_id) DO UPDATE 
-            SET total_messages = user_activity.total_messages + 1
-        """, chat_id, user_id)
 
 async def get_user_profile_data(chat_id: int, user_id: int):
     """Fetches profile data for the /info command."""
@@ -639,7 +645,7 @@ async def add_rss_feed(url: str, chat_id: int):
     if not pool: return
     async with pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO rss_feeds (feed_url, target_chat_id) VALUES ($1, $2) ON CONFLICT (feed_url) DO NOTHING",
+            "INSERT INTO rss_feeds (feed_url, target_chat_id) VALUES ($1, $2) ON CONFLICT (feed_url, target_chat_id) DO NOTHING",
             url, chat_id
         )
 
@@ -672,7 +678,7 @@ async def add_trusted_user(chat_id: int, user_id: int, added_by: int):
     if not pool: return
     async with pool.acquire() as conn:
         await conn.execute("""
-            INSERT INTO trusted_users (chat_id, user_id, added_by)
+            INSERT INTO trusted_users (chat_id, user_id, trusted_by)
             VALUES ($1, $2, $3)
             ON CONFLICT DO NOTHING
         """, chat_id, user_id, added_by)
@@ -804,10 +810,21 @@ async def add_reputation(giver_id: int, receiver_id: int, chat_id: int, points: 
             VALUES ($1, $2, $3)
         """, giver_id, receiver_id, chat_id)
 
-async def get_top_reputation(limit=10, offset=0):
+async def get_top_reputation(chat_id: int | None = None, limit=10, offset=0):
     pool = await get_pool()
     if not pool: return []
     async with pool.acquire() as conn:
+        if chat_id is not None:
+            return await conn.fetch(
+                """
+                SELECT r.user_id, r.points
+                FROM reputation r
+                INNER JOIN user_activity ua ON ua.user_id = r.user_id AND ua.chat_id = $1
+                ORDER BY r.points DESC
+                LIMIT $2 OFFSET $3
+                """,
+                chat_id, limit, offset,
+            )
         return await conn.fetch("SELECT user_id, points FROM reputation ORDER BY points DESC LIMIT $1 OFFSET $2", limit, offset)
 
 async def get_top_xp(chat_id: int, limit=10, offset=0):
@@ -1086,6 +1103,18 @@ async def delete_template(name: str):
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM templates WHERE name = $1", clean_name)
         await conn.execute("UPDATE downloads SET is_active = FALSE WHERE name = $1", clean_name)
+        current_default = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'default_file'")
+        if current_default and current_default.strip().lower() == clean_name:
+            newest = await conn.fetchval(
+                "SELECT name FROM templates WHERE is_active = TRUE ORDER BY updated_at DESC NULLS LAST, name ASC LIMIT 1"
+            )
+            if newest:
+                await conn.execute(
+                    "INSERT INTO bot_settings (key, value) VALUES ('default_file', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
+                    newest,
+                )
+            else:
+                await conn.execute("DELETE FROM bot_settings WHERE key = 'default_file'")
 
 
 # ================= DOWNLOAD STATISTICS =================
@@ -1368,4 +1397,34 @@ async def delete_logged_message(chat_id: int, msg_id: int):
             "DELETE FROM group_messages WHERE chat_id = $1 AND msg_id = $2",
             chat_id,
             msg_id,
+        )
+
+
+async def get_user_id_by_username(chat_id: int, username: str):
+    """Resolves a @username to a user_id from recent group_messages."""
+    pool = await get_pool()
+    if not pool or not username:
+        return None
+    clean_username = username.lstrip("@")
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """
+            SELECT user_id FROM group_messages
+            WHERE chat_id = $1 AND LOWER(username) = LOWER($2)
+            ORDER BY msg_id DESC LIMIT 1
+            """,
+            chat_id,
+            clean_username,
+        )
+
+
+async def prune_old_member_events(days: int = 90):
+    """Prunes member_events older than the specified number of days."""
+    pool = await get_pool()
+    if not pool:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM member_events WHERE timestamp < NOW() - ($1 * INTERVAL '1 day')",
+            days,
         )
