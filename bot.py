@@ -2210,7 +2210,7 @@ async def _edit_captcha_prompt(bot, query, chat_id: int, target_uid: int, is_eph
                 "editEphemeralMessageText",
                 api_kwargs={
                     "chat_id": chat_id,
-                    "message_id": query.message.message_id,
+                    "ephemeral_message_id": query.message.message_id,
                     "receiver_user_id": target_uid,
                     "text": text,
                     "parse_mode": "HTML",
@@ -2239,7 +2239,7 @@ async def _delete_captcha_prompt(bot, query, chat_id: int, target_uid: int, is_e
                 "deleteEphemeralMessage",
                 api_kwargs={
                     "chat_id": chat_id,
-                    "message_id": query.message.message_id,
+                    "ephemeral_message_id": query.message.message_id,
                     "receiver_user_id": target_uid,
                 },
             )
@@ -2570,7 +2570,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 key = (chat.id, user.id)
                 now_ts = time.time()
                 pending = _pending_human_verifications.get(key)
-                if not pending or now_ts > pending.get("expires_at", 0):
+                if not pending or now_ts > pending.get("reprompt_after", pending.get("expires_at", 0)):
                     expr, ans, options = _build_math_challenge()
                     user_mention = f"<a href='tg://user?id={user.id}'>{html.escape(user.first_name)}</a>"
                     kb = [[
@@ -2605,6 +2605,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             "answer": ans,
                             "msg_id": prompt_msg.message_id,
                             "expires_at": now_ts + 300,
+                            "reprompt_after": now_ts + 30,
                             "is_ephemeral": is_ephemeral,
                         }
                     except TelegramError as e:
