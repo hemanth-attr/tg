@@ -1,0 +1,243 @@
+================================================================================
+                TELEGRAM COMMUNITY & MODERATION BOT — FULL REPORT
+================================================================================
+
+1. OVERVIEW & ARCHITECTURE
+--------------------------------------------------------------------------------
+This bot is a multi-feature Telegram group moderation, community engagement,
+file-delivery, and admin-dashboard platform built with:
+
+  * Bot Framework    : python-telegram-bot (async, webhook + job-queue)
+  * Web / Mini App   : Flask + Hypercorn (ASGI via asgiref)
+  * Database         : Turso (libsql / SQLite over HTTP, thread-safe via
+                       asyncio.to_thread + threading.Lock, with in-memory
+                       chat_settings cache)
+  * ML Spam Filter   : scikit-learn + joblib TF-IDF spam classifier
+  * Feeds            : feedparser (RSS/Atom automation)
+
+Key Entry Points:
+  * bot.py                      — Main webhook server, commands, message &
+                                  callback handlers, scheduled jobs
+  * config.py                   — Environment variables & defaults
+  * database.py                 — Turso/SQLite schema, migrations, async CRUD
+  * modules/moderation/         — spam_detection.py, link_protection.py,
+                                  raid_protection.py
+  * modules/community/          — xp_system.py, achievements.py,
+                                  leaderboards.py, welcome.py
+  * modules/content/            — file_delivery.py, rss_automation.py,
+                                  broadcast.py
+  * modules/admin/              — miniapp_api.py, dashboard.py, audit.py,
+                                  ai_assistant.py
+
+
+2. ENVIRONMENT VARIABLES
+--------------------------------------------------------------------------------
+  TOKEN               — Telegram Bot API token from @BotFather (Required)
+  WEBHOOK_URL         — Public HTTPS URL of your server (Required)
+  WEBHOOK_SECRET      — Random secret string for webhook verification
+  ADMIN_IDS           — Comma-separated Telegram user IDs of global admins
+  TURSO_DATABASE_URL  — libsql://...turso.io database URL (Required)
+  TURSO_AUTH_TOKEN    — Turso read/write auth token (Required)
+  PORT                — HTTP server port (default: 10000)
+
+
+3. CORE FEATURES & HOW THEY WORK (WITH EXAMPLES)
+--------------------------------------------------------------------------------
+
+[A] MULTI-LAYER SPAM & SCAM DETECTION
+  * Flood & Media Flood:
+    Tracks message timestamps per user. If a user sends >= flood_threshold
+    messages within flood_interval seconds (e.g., 3 messages in 5s), the
+    message is deleted and a warning is issued.
+  * Risk Scoring (modules/moderation/spam_detection.py):
+    Scores messages based on keywords, emojis, hidden links, unknown links,
+    Telegram invite links, strict first-message checks, and the ML classifier:
+      - Score 31–60  -> monitor (logged in audit_log without deleting)
+      - Score 61–80  -> applies configured spam_action:
+                          * warn        : warn only (keeps message)
+                          * delete_warn : deletes message + issues warning
+                          * delete      : deletes message only
+                          * mute        : deletes message + 24h mute
+      - Score 81+    -> delete_mute (or delete_only if configured)
+  * 3-Strike Escalation:
+    Warnings expire after 24 hours. Reaching 3 active warnings (> 2)
+    automatically mutes the user for 24 hours.
+
+  Example:
+    A new user posts "Join my crypto group t.me/+abc123" -> Risk Score >= 81 ->
+    Message deleted + user muted for 24h + logged to audit_log.
+
+[B] PERIODIC HUMAN VERIFICATION (MATH ADDITION CAPTCHA)
+  * Settings:
+      - human_verify_enabled (bool, default: False)
+      - human_verify_interval_days (int, default: 1 — daily=1, weekly=7, etc.)
+  * Bypass:
+      - Group admins, SYSTEM_BOT_IDS, and trusted users (/trust) bypass
+        verification automatically.
+  * Flow:
+      1. When an unverified user (or someone whose last verification is older
+         than human_verify_interval_days) sends a message in the group:
+         - Their message is deleted immediately.
+         - The bot sends an ephemeral math addition prompt in the group
+           (visible ONLY to that user via `ephemeral_message_parameters`,
+           keeping the group chat clean) with 3 button options:
+           "🛡 Human Verification Required
+            @User, please solve this quick math check to send messages:
+            ❓ What is 7 + 5 = ?"
+           [ 10 ]  [ 12 ]  [ 14 ]
+      2. If they tap the wrong answer, the ephemeral prompt updates
+         (`editEphemeralMessageText`) with a new question & 3 new options.
+      3. When they tap [ 12 ], they are saved in `verified_users` with the
+         current UTC timestamp, the ephemeral prompt is deleted
+         (`deleteEphemeralMessage`), and they can send messages freely for
+         the configured interval—while all normal scam, flood, link, and
+         ML checks still run on their messages.
+
+[C] PRIVATE WARNINGS & MINI APP INBOX PRIVATE MESSAGES
+  * Private Warnings (private_warnings = True):
+      - Warnings are sent directly to the user's private DM and to group
+        admins' DMs with Cancel/Unmute buttons.
+      - If the user has never started the bot in DM, it falls back to an
+        ephemeral in-group message (Bot API 10.2+ `ephemeral_message_parameters`)
+        visible ONLY to that user (and falls back to public notice only if
+        ephemeral delivery also fails).
+  * Mini App Inbox Private Send (🔒 Private: ON):
+      - In the Mini App Inbox, tap any user's message and toggle
+        `🔒 Private: OFF` -> `🔒 Private: ON`.
+      - Sends the reply directly to that user via DM; if DM is blocked, sends
+        an ephemeral message inside the group visible only to that user.
+
+  Example:
+    Admin taps a user's question in Mini App Inbox -> toggles `🔒 Private: ON`
+    -> types "Please check your DMs for your license key" -> Send Private.
+    Only that user receives it; other group members see nothing.
+
+[D] RAID PROTECTION & EMERGENCY LOCKDOWN
+  * Tracks rapid joins per group (raid_threshold joins within raid_window sec).
+  * When triggered, activates a 30-minute lockdown (`raid_state` table) and
+    automatically restricts newly joining non-admin users.
+  * Can also be toggled manually from the Mini App (`/api/lockdown`).
+
+[E] FORCE-SUB & DYNAMIC FILE DELIVERY
+  * Unlimited required channels/groups stored in `required_channels` table.
+  * Admins can upload templates (Telegram files or external URLs) with
+    versions, changelogs, per-file force-sub toggle, and download counters.
+  * Users get files via `/start`, `/start <template_name>`, or `/getfile`.
+  * If Force-Sub is active, users must join all active required channels and
+    tap "✅ Done" before the file is unlocked.
+
+  Example:
+    1. Admin runs `/files` -> Upload File -> names it `leafui`, version `1.2`.
+    2. User opens `https://t.me/YourBot?start=leafui`.
+    3. Bot checks channel membership; once joined, sends `leafui v1.2` and
+       increments `download_count`.
+
+[F] COMMUNITY ENGAGEMENT (XP, LEVELS, REPUTATION, ACHIEVEMENTS)
+  * XP & Levels: Users earn `xp_per_message` (with `xp_cooldown` seconds) and
+    level up automatically with optional notifications.
+  * Reputation: Users reply `+1` / `thanks` / `/rep` to reward helpful members
+    (5-minute per-target cooldown, 3 points/day limit).
+  * Achievements: Auto-awarded milestones (First Blood, Chatterbox, Veteran,
+    Helpful Hero, Community Pillar).
+  * Leaderboards: `/top` (XP, Messages, Reputation) and `/toprep`.
+  * Welcome & Leave: Custom HTML templates with `{first}`, `{username}`,
+    `{group}` placeholders and optional auto-delete timers.
+
+[G] ADMIN MINI APP (WEB DASHBOARD)
+  Open via `/inbox` (in private chat) or the bot's Menu Button. Includes 5 tabs:
+    1. Inbox    — Live group chat log, search, reply/edit/delete/pin/react,
+                  private-to-user send, user moderation modal, AI risk check
+    2. Files    — Upload/edit/toggle/delete templates, announce releases,
+                  add/edit/toggle/delete/check Force-Sub channels & custom
+                  Join Gate caption
+    3. Settings — Configure all moderation, verification, welcome/leave, and
+                  community settings per group + Emergency Lockdown toggle
+    4. Tools    — Scheduled announcements (`/ntf`), RSS feeds, Broadcasts
+    5. Stats    — Group analytics, audit logs, and top users
+
+
+4. COMMAND REFERENCE (WITH EXAMPLES)
+--------------------------------------------------------------------------------
+User Commands:
+  /start [file_name]       Start bot or download a template
+                           Ex: /start leafui
+  /help                    Show available commands
+  /getfile [name]          Request the default or named file
+  /info                    View your (or replied user's) profile, XP & warns
+  /achievements            View earned achievements
+  /top                     Interactive group leaderboard (XP / Messages / Rep)
+  /toprep                  Top reputation leaderboard in the group
+  /report                  Reply to a message to alert group admins
+  /id                      Show your Telegram user ID and current chat ID
+
+Moderation & Admin Commands (Groups):
+  /warn [reason]           Reply to a user to warn them (auto-mutes at 3)
+                           Ex: /warn Posting spam links
+  /warnings                Reply to a user to view their warning history
+  /mute                    Reply to a user to mute them
+  /unmute [@user|id]       Unmute a user
+  /ban                     Reply to a user to ban them
+  /unban [@user|id]        Unban a user
+  /trust                   Reply to a user to exempt them from spam & captcha
+  /untrust                 Reply to a user to remove trusted status
+  /panel                   Open interactive inline moderation/settings dashboard
+  /ask <question>          Ask the AI assistant about a user or group activity
+                           Ex: /ask Is this user safe? (reply to user)
+  /analytics [days]        View group join/leave/spam/message stats (Ex: /analytics 7)
+  /audit [limit]           View recent moderation audit log
+  /check_permissions       Verify bot's admin permissions in the group
+  /set_strict_mode         Toggle strict first-message mode
+  /set_ml_check            Toggle ML spam classifier
+  /set_reaction_mode       Toggle auto-reactions
+
+Files, Channels & Tools (Private / Admin):
+  /files                   Interactive File Manager
+  /channels                Interactive Force-Sub Channel Manager
+  /addchannel <id> [url]   Add a required channel/group
+                           Ex: /addchannel -1002810504524 https://t.me/Plus_UI_Official
+  /delchannel <id>         Remove a required channel
+  /testfile <name>         Preview how a file delivery looks
+  /setdefault <name>       Set default download template
+  /delfile <name>          Delete a template
+  /dlstats                 View template download statistics
+  /inbox                   Open the Admin Mini App
+  /ntf                     Schedule recurring/one-time group announcements
+  /addfeed <url>           Subscribe group to an RSS feed
+                           Ex: /addfeed https://example.com/feed.xml
+  /removefeed <url>        Unsubscribe group from an RSS feed
+  /broadcast <msg>         Broadcast a message to all private bot users
+  /rscore <user> <pts>     Set reputation points manually
+  /mcount <user> <cnt>     Set message count manually
+
+
+5. TURSO (SQLITE) DATABASE TABLES
+--------------------------------------------------------------------------------
+  1.  chat_settings        Per-group moderation, verification & community config
+  2.  warnings             Active warning counts and 24h expiry timestamps
+  3.  warning_history      Historical log of all warnings issued
+  4.  user_activity        Initial message counts, total messages, first_seen
+  5.  announcements        Scheduled group announcements
+  6.  rss_feeds            RSS feed URLs, target chats, last_entry_id
+  7.  reputation           Global user reputation points
+  8.  reputation_history   5-min cooldown & daily limit tracking
+  9.  bot_users            Private-chat users for broadcasts
+  10. audit_log            All moderation & config actions with JSON metadata
+  11. trusted_users        Per-group trusted users (bypass spam & captcha)
+  12. user_xp              Per-group XP, level, and cooldown timestamps
+  13. achievements         Achievement definitions
+  14. user_achievements    Earned achievements per user & group
+  15. downloads            Template version history & download counts
+  16. raid_state           Per-group raid lockdown status & expiry
+  17. member_events        Joins, leaves, messages, spam_blocks, warnings
+  18. templates            Active file/URL templates & metadata
+  19. group_messages       Latest 100 messages per group for Mini App Inbox
+  20. required_channels    Dynamic Force-Sub channels & invite URLs
+  21. bot_settings         Global key-value settings (default_file, captions)
+  22. verified_users       Per-group human verification timestamps
+
+  * Retention Policy:
+    `periodic_cleanup_job` automatically prunes `audit_log`, `member_events`,
+    and `warning_history` rows older than 45 days (`prune_old_logs(45)`),
+    and `group_messages` is capped at the latest 100 messages per group.
+
+================================================================================

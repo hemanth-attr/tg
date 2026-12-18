@@ -1538,12 +1538,12 @@ async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE):
     """JobQueue function to periodically clean expired warnings and flood cache."""
     global user_behavior
     
-    # 1. Clean expired warnings and old member events from DB
+    # 1. Clean expired warnings and old unbounded logs (45-day retention)
     try:
         await db.clean_expired_warnings_async()
-        await db.prune_old_member_events(90)
+        await db.prune_old_logs(45)
     except Exception as e:
-        logger.error("Failed to clean expired warnings/events: %s", e)
+        logger.error("Failed to clean expired warnings/logs: %s", e)
 
     # 2. Clean in-memory flood cache
     now = time.time()
@@ -2203,6 +2203,55 @@ def _build_math_challenge() -> tuple[str, int, list[int]]:
     return f"{a} + {b}", ans, options
 
 
+async def _edit_captcha_prompt(bot, query, chat_id: int, target_uid: int, is_ephemeral: bool, text: str, reply_markup: InlineKeyboardMarkup):
+    if is_ephemeral and query.message:
+        try:
+            await bot.do_api_request(
+                "editEphemeralMessageText",
+                api_kwargs={
+                    "chat_id": chat_id,
+                    "message_id": query.message.message_id,
+                    "receiver_user_id": target_uid,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": reply_markup.to_dict(),
+                },
+            )
+            return
+        except TelegramError:
+            pass
+    try:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        pass
+
+
+async def _delete_captcha_prompt(bot, query, chat_id: int, target_uid: int, is_ephemeral: bool):
+    if not query.message:
+        return
+    if is_ephemeral:
+        try:
+            await bot.do_api_request(
+                "deleteEphemeralMessage",
+                api_kwargs={
+                    "chat_id": chat_id,
+                    "message_id": query.message.message_id,
+                    "receiver_user_id": target_uid,
+                },
+            )
+            return
+        except TelegramError:
+            pass
+    try:
+        await query.message.delete()
+    except TelegramError:
+        pass
+
+
 async def handle_human_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
@@ -2225,6 +2274,7 @@ async def handle_human_verify_callback(update: Update, context: ContextTypes.DEF
 
     key = (chat_id, target_uid)
     pending = _pending_human_verifications.get(key)
+    is_ephemeral = pending.get("is_ephemeral", False) if pending else False
     now_ts = time.time()
 
     if not pending or now_ts > pending.get("expires_at", 0):
@@ -2233,21 +2283,19 @@ async def handle_human_verify_callback(update: Update, context: ContextTypes.DEF
             "answer": ans,
             "msg_id": query.message.message_id if query.message else 0,
             "expires_at": now_ts + 300,
+            "is_ephemeral": is_ephemeral,
         }
         user_mention = f"<a href='tg://user?id={target_uid}'>{html.escape(query.from_user.first_name)}</a>"
-        kb = [[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]]
-        try:
-            await query.edit_message_text(
-                text=(
-                    f"🛡 <b>Human Verification Refreshed</b>\n"
-                    f"{user_mention}, please solve this math check:\n\n"
-                    f"❓ What is <b>{expr} = ?</b>"
-                ),
-                reply_markup=InlineKeyboardMarkup(kb),
-                parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]])
+        await _edit_captcha_prompt(
+            context.bot, query, chat_id, target_uid, is_ephemeral,
+            text=(
+                f"🛡 <b>Human Verification Refreshed</b>\n"
+                f"{user_mention}, please solve this math check:\n\n"
+                f"❓ What is <b>{expr} = ?</b>"
+            ),
+            reply_markup=kb,
+        )
         await query.answer("⏳ Challenge refreshed, please answer the new question.")
         return
 
@@ -2258,32 +2306,26 @@ async def handle_human_verify_callback(update: Update, context: ContextTypes.DEF
             chat_id, target_uid, target_uid, "human_verified", reason="Passed math captcha"
         )
         await query.answer("✅ Verified! You can now send messages.", show_alert=True)
-        if query.message:
-            try:
-                await query.message.delete()
-            except TelegramError:
-                pass
+        await _delete_captcha_prompt(context.bot, query, chat_id, target_uid, is_ephemeral)
     else:
         expr, ans, options = _build_math_challenge()
         _pending_human_verifications[key] = {
             "answer": ans,
             "msg_id": query.message.message_id if query.message else 0,
             "expires_at": now_ts + 300,
+            "is_ephemeral": is_ephemeral,
         }
         user_mention = f"<a href='tg://user?id={target_uid}'>{html.escape(query.from_user.first_name)}</a>"
-        kb = [[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]]
-        try:
-            await query.edit_message_text(
-                text=(
-                    f"❌ <b>Wrong answer, try again!</b>\n"
-                    f"{user_mention}, solve this quick math check:\n\n"
-                    f"❓ What is <b>{expr} = ?</b>"
-                ),
-                reply_markup=InlineKeyboardMarkup(kb),
-                parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]])
+        await _edit_captcha_prompt(
+            context.bot, query, chat_id, target_uid, is_ephemeral,
+            text=(
+                f"❌ <b>Wrong answer, try again!</b>\n"
+                f"{user_mention}, solve this quick math check:\n\n"
+                f"❓ What is <b>{expr} = ?</b>"
+            ),
+            reply_markup=kb,
+        )
         await query.answer("❌ Wrong answer! Try the new question.")
 
 
@@ -2535,21 +2577,35 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat.id}:{user.id}:{opt}")
                         for opt in options
                     ]]
+                    prompt_text = (
+                        f"🛡 <b>Human Verification Required</b>\n"
+                        f"{user_mention}, please solve this quick math check to send messages:\n\n"
+                        f"❓ What is <b>{expr} = ?</b>"
+                    )
+                    prompt_markup = InlineKeyboardMarkup(kb)
+                    is_ephemeral = False
                     try:
-                        prompt_msg = await context.bot.send_message(
-                            chat_id=chat.id,
-                            text=(
-                                f"🛡 <b>Human Verification Required</b>\n"
-                                f"{user_mention}, please solve this quick math check to send messages:\n\n"
-                                f"❓ What is <b>{expr} = ?</b>"
-                            ),
-                            reply_markup=InlineKeyboardMarkup(kb),
-                            parse_mode=ParseMode.HTML,
-                        )
+                        try:
+                            prompt_msg = await context.bot.send_message(
+                                chat_id=chat.id,
+                                text=prompt_text,
+                                reply_markup=prompt_markup,
+                                parse_mode=ParseMode.HTML,
+                                api_kwargs={"ephemeral_message_parameters": {"receiver_user_id": user.id}},
+                            )
+                            is_ephemeral = True
+                        except TelegramError:
+                            prompt_msg = await context.bot.send_message(
+                                chat_id=chat.id,
+                                text=prompt_text,
+                                reply_markup=prompt_markup,
+                                parse_mode=ParseMode.HTML,
+                            )
                         _pending_human_verifications[key] = {
                             "answer": ans,
                             "msg_id": prompt_msg.message_id,
                             "expires_at": now_ts + 300,
+                            "is_ephemeral": is_ephemeral,
                         }
                     except TelegramError as e:
                         logger.warning("Failed to send human verification prompt: %s", e)

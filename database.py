@@ -1918,6 +1918,19 @@ async def prune_old_member_events(days: int = 90):
     await _run_db(_op)
 
 
+async def prune_old_logs(days: int = 45):
+    """Prunes audit_log, member_events, and warning_history older than `days` days."""
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+    def _op(conn):
+        conn.execute("DELETE FROM audit_log WHERE timestamp < ?", (cutoff_iso,))
+        conn.execute("DELETE FROM member_events WHERE timestamp < ?", (cutoff_iso,))
+        conn.execute("DELETE FROM warning_history WHERE created_at < ?", (cutoff_iso,))
+        conn.commit()
+
+    await _run_db(_op)
+
+
 # ================= AUDIT LOG & RAID STATE HELPERS =================
 
 async def log_audit_action(
