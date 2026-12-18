@@ -10,6 +10,13 @@ TOKEN = os.getenv("TOKEN")
 if not TOKEN:
     logging.critical("FATAL: TOKEN environment variable not set.")
 
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL")
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
+if not TURSO_DATABASE_URL:
+    logging.critical("FATAL: TURSO_DATABASE_URL environment variable not set.")
+if not TURSO_AUTH_TOKEN:
+    logging.critical("FATAL: TURSO_AUTH_TOKEN environment variable not set.")
+
 # === Channel Configuration ===
 CHANNEL_DATA = {
     -1002548514150: "https://t.me/Blogger_Templates_Updated",

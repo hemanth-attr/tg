@@ -2735,9 +2735,8 @@ async def run_bot_server():
     finally:
         logger.info("Shutting down application...")
         await application.stop()
-        if db.db_pool:
-            logger.info("Closing database pool...")
-            await db.db_pool.close()
+        logger.info("Closing database connection...")
+        await db.close_db()
         logger.info("Application stopped. Bot server shut down gracefully.")
 
 def main():

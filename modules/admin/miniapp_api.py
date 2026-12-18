@@ -726,12 +726,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                 await log_action(cid, actor_id, uid, "ban", reason=reason)
                 return "User banned"
             elif action == "trust":
-                pool = await db.get_pool()
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        "INSERT INTO trusted_users (chat_id, user_id, trusted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                        cid, uid, actor_id,
-                    )
+                await db.add_trusted_user(cid, uid, actor_id)
                 await log_action(cid, actor_id, uid, "trust_user")
                 return "Marked as Trusted"
             elif action == "untrust":
@@ -806,12 +801,8 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                 return jsonify({"error": "Invalid chat_id"}), 400
 
             async def _get_state():
-                pool = await db.get_pool()
-                if not pool:
-                    return False
-                async with pool.acquire() as conn:
-                    row = await conn.fetchrow("SELECT is_active FROM raid_state WHERE chat_id = $1", chat_id)
-                    return bool(row["is_active"]) if row else False
+                state = await db.get_raid_state(chat_id)
+                return bool(state["is_active"]) if state else False
 
             return jsonify({"locked": run_async(_get_state())})
 
@@ -830,17 +821,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                 can_send_other_messages=True, can_add_web_page_previews=True, can_invite_users=True,
             )
             await ptb_app.bot.set_chat_permissions(cid, perms)
-            pool = await db.get_pool()
-            if pool:
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        """
-                        INSERT INTO raid_state (chat_id, is_active, activated_at)
-                        VALUES ($1, $2, NOW())
-                        ON CONFLICT (chat_id) DO UPDATE SET is_active = $2, activated_at = NOW()
-                        """,
-                        cid, lock,
-                    )
+            await db.set_raid_state(cid, lock)
             await log_action(cid, int(admin["id"]), None, "lockdown_on" if lock else "lockdown_off")
             await ptb_app.bot.send_message(
                 cid,

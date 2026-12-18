@@ -14,11 +14,7 @@ join_history: dict[int, list[float]] = {}
 LOCKDOWN_DURATION_MINUTES = 30
 
 async def get_raid_state(chat_id: int):
-    pool = await db.get_pool()
-    if pool:
-        async with pool.acquire() as conn:
-            return await conn.fetchrow("SELECT is_active, expires_at FROM raid_state WHERE chat_id = $1", chat_id)
-    return None
+    return await db.get_raid_state(chat_id)
 
 async def process_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE, new_members: list | None = None):
     """
@@ -114,23 +110,11 @@ async def _trigger_lockdown(chat, context, now, threshold):
             "New members will be automatically muted.",
             parse_mode="Markdown"
         )
-        from datetime import datetime, timedelta, timezone
         expires_dt = datetime.now(timezone.utc) + timedelta(minutes=LOCKDOWN_DURATION_MINUTES)
-        pool = await db.get_pool()
-        if pool:
-            async with pool.acquire() as conn:
-                await conn.execute("""
-                INSERT INTO raid_state (chat_id, is_active, activated_at, join_count, expires_at)
-                VALUES ($1, TRUE, NOW(), $2, $3)
-                ON CONFLICT (chat_id) DO UPDATE SET
-                is_active = TRUE, activated_at = NOW(), join_count = $2, expires_at = $3
-            """, chat_id, threshold, expires_dt)
+        await db.set_raid_state(chat_id, True, join_count=threshold, expires_at=expires_dt)
                 
     except Exception as e:
         logger.error(f"Failed to trigger lockdown in {chat_id}: {e}")
 
 async def _clear_raid_state(chat_id: int):
-    pool = await db.get_pool()
-    if pool:
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE raid_state SET is_active = FALSE WHERE chat_id = $1", chat_id)
+    await db.clear_raid_state(chat_id)
