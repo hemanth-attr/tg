@@ -79,6 +79,8 @@ SETTINGS_SCHEMA = [
             {"key": "raid_protection", "label": "Raid Protection", "desc": "Auto-lockdown during mass joins", "type": "bool"},
             {"key": "media_flood_protection", "label": "Media Flood Protection", "desc": "Block rapid media/sticker spam", "type": "bool"},
             {"key": "username_required", "label": "Require @Username", "desc": "Warn users without a public username", "type": "bool"},
+            {"key": "human_verify_enabled", "label": "Human Verification (Math Captcha)", "desc": "Delete unverified users' messages until they solve a quick addition check", "type": "bool"},
+            {"key": "human_verify_interval_days", "label": "Re-Verify Every (Days)", "desc": "1 = daily, 7 = weekly, etc.", "type": "int", "min": 1, "max": 365},
             {"key": "auto_reaction", "label": "Auto-Reactions", "desc": "React to admin & channel posts", "type": "bool"},
             {"key": "link_mode", "label": "Link Filtering", "type": "select", "options": ["normal", "strict", "allow"]},
             {"key": "spam_action", "label": "Default Spam Action", "type": "select", "options": ["warn", "delete_warn", "mute", "ban", "delete"]},
@@ -484,6 +486,8 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
         use_html = str(data.get("use_html", "true")).lower() in ("1", "true", "yes")
         buttons_raw = data.get("buttons", "")
         reply_markup = _parse_inline_buttons(buttons_raw)
+        private_user_id = data.get("private_user_id") or None
+        private_user_name = (data.get("private_user_name") or "").strip()
 
         if not chat_id or (not text and not media_file):
             return jsonify({"error": "Provide a message or attach a file"}), 400
@@ -494,6 +498,67 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
 
         async def _send():
             cid = int(chat_id)
+            parse_mode = "HTML" if use_html else None
+
+            if private_user_id:
+                target_uid = int(private_user_id)
+                dm_kwargs = {"chat_id": target_uid}
+                if reply_markup:
+                    dm_kwargs["reply_markup"] = reply_markup
+                try:
+                    if file_bytes:
+                        inp = InputFile(io.BytesIO(file_bytes), filename=filename or "file")
+                        if text:
+                            dm_kwargs["caption"] = text
+                            if parse_mode:
+                                dm_kwargs["parse_mode"] = parse_mode
+                        if mimetype.startswith("image/"):
+                            sent = await ptb_app.bot.send_photo(photo=inp, **dm_kwargs)
+                        elif mimetype.startswith("video/"):
+                            sent = await ptb_app.bot.send_video(video=inp, **dm_kwargs)
+                        elif mimetype.startswith("audio/"):
+                            sent = await ptb_app.bot.send_audio(audio=inp, **dm_kwargs)
+                        else:
+                            sent = await ptb_app.bot.send_document(document=inp, **dm_kwargs)
+                    else:
+                        dm_kwargs["text"] = text
+                        if parse_mode:
+                            dm_kwargs["parse_mode"] = parse_mode
+                        sent = await ptb_app.bot.send_message(**dm_kwargs)
+                    return sent.message_id
+                except TelegramError:
+                    # Fallback: send an ephemeral message inside the group visible only to target_uid (Bot API 10.2+)
+                    eph_kw = {
+                        "chat_id": cid,
+                        "api_kwargs": {"ephemeral_message_parameters": {"receiver_user_id": target_uid}},
+                    }
+                    if reply_markup:
+                        eph_kw["reply_markup"] = reply_markup
+                    if reply_to_msg_id:
+                        eph_kw["reply_parameters"] = ReplyParameters(
+                            message_id=int(reply_to_msg_id), allow_sending_without_reply=True
+                        )
+                    if file_bytes:
+                        inp = InputFile(io.BytesIO(file_bytes), filename=filename or "file")
+                        if text:
+                            eph_kw["caption"] = text
+                            if parse_mode:
+                                eph_kw["parse_mode"] = parse_mode
+                        if mimetype.startswith("image/"):
+                            sent = await ptb_app.bot.send_photo(photo=inp, **eph_kw)
+                        elif mimetype.startswith("video/"):
+                            sent = await ptb_app.bot.send_video(video=inp, **eph_kw)
+                        elif mimetype.startswith("audio/"):
+                            sent = await ptb_app.bot.send_audio(audio=inp, **eph_kw)
+                        else:
+                            sent = await ptb_app.bot.send_document(document=inp, **eph_kw)
+                    else:
+                        eph_kw["text"] = text
+                        if parse_mode:
+                            eph_kw["parse_mode"] = parse_mode
+                        sent = await ptb_app.bot.send_message(**eph_kw)
+                    return sent.message_id
+
             kwargs = {"chat_id": cid}
             if reply_markup:
                 kwargs["reply_markup"] = reply_markup
@@ -1693,6 +1758,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         <button class="qa-btn" id="editBtn" style="display:none" onclick="startEditMode()">✏️ Edit</button>
         <button class="qa-btn" onclick="quickPin()">📌 Pin</button>
         <button class="qa-btn danger" onclick="quickDelete()">🗑 Delete</button>
+        <button class="qa-btn" id="privTargetBtn" style="display:none" onclick="togglePrivateTarget()">🔒 Private: OFF</button>
         <button class="qa-btn" id="userInfoBtn" style="display:none" onclick="openUserModal()">🧠 User / Mod</button>
       </div>
     </div>
@@ -2430,7 +2496,12 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         $("replyPreview").textContent = selectedMsg.preview;
         $("sendBtn").textContent = "Reply";
         $("editBtn").style.display = selectedMsg.is_bot ? "inline-block" : "none";
-        $("userInfoBtn").style.display = (!selectedMsg.is_bot && selectedMsg.user_id) ? "inline-block" : "none";
+        const canPriv = (!selectedMsg.is_bot && selectedMsg.user_id);
+        $("userInfoBtn").style.display = canPriv ? "inline-block" : "none";
+        $("privTargetBtn").style.display = canPriv ? "inline-block" : "none";
+        privateTargetMode = false;
+        $("privTargetBtn").textContent = "🔒 Private: OFF";
+        $("privTargetBtn").classList.remove("ok");
         document.querySelectorAll(".msg").forEach(x => x.classList.remove("selected"));
         node.classList.add("selected");
         $("actionBar").classList.add("show");
@@ -2449,8 +2520,18 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     $("sendBtn").textContent = "Save";
     $("replyInput").focus();
   }
+  let privateTargetMode = false;
+  function togglePrivateTarget() {
+    if (!selectedMsg?.user_id) return;
+    privateTargetMode = !privateTargetMode;
+    $("privTargetBtn").textContent = privateTargetMode ? "🔒 Private: ON" : "🔒 Private: OFF";
+    $("sendBtn").textContent = privateTargetMode ? "Send Private" : "Reply";
+  }
+
   function clearSelection() {
-    selectedMsg = null; editMode = false;
+    selectedMsg = null; editMode = false; privateTargetMode = false;
+    $("privTargetBtn").style.display = "none";
+    $("privTargetBtn").textContent = "🔒 Private: OFF";
     $("sendBtn").textContent = "Send";
     $("actionBar").classList.remove("show");
     $("emojiDrawer").classList.remove("open");
@@ -2516,6 +2597,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         fd.append("use_html", "true");
         if (selectedMsg?.msg_id) fd.append("reply_to_msg_id", selectedMsg.msg_id);
         if (selectedMsg?.preview) fd.append("reply_to_preview", selectedMsg.preview);
+        if (privateTargetMode && selectedMsg?.user_id) {
+          fd.append("private_user_id", selectedMsg.user_id);
+          fd.append("private_user_name", selectedMsg.sender || "");
+        }
         if (pendingFile) fd.append("media", pendingFile);
         const btns = $("replyButtons").value.trim();
         if (btns) fd.append("buttons", btns);

@@ -2185,6 +2185,108 @@ async def _log_for_miniapp(msg: Message, chat: Chat):
         reply_to_preview=reply_to_preview,
         is_bot=bool(user.is_bot),
     )
+_pending_human_verifications: dict[tuple[int, int], dict] = {}
+
+
+def _build_math_challenge() -> tuple[str, int, list[int]]:
+    a = random.randint(1, 15)
+    b = random.randint(1, 15)
+    ans = a + b
+    wrongs = set()
+    while len(wrongs) < 2:
+        delta = random.choice([-4, -3, -2, -1, 1, 2, 3, 4, 5])
+        cand = ans + delta
+        if cand >= 1 and cand != ans:
+            wrongs.add(cand)
+    options = [ans, *wrongs]
+    random.shuffle(options)
+    return f"{a} + {b}", ans, options
+
+
+async def handle_human_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    parts = query.data.split(":")
+    if len(parts) != 4:
+        await query.answer("Invalid verification data.", show_alert=True)
+        return
+    try:
+        chat_id = int(parts[1])
+        target_uid = int(parts[2])
+        chosen = int(parts[3])
+    except ValueError:
+        await query.answer("Invalid verification data.", show_alert=True)
+        return
+
+    if query.from_user.id != target_uid:
+        await query.answer("⛔ This verification is only for the mentioned user.", show_alert=True)
+        return
+
+    key = (chat_id, target_uid)
+    pending = _pending_human_verifications.get(key)
+    now_ts = time.time()
+
+    if not pending or now_ts > pending.get("expires_at", 0):
+        expr, ans, options = _build_math_challenge()
+        _pending_human_verifications[key] = {
+            "answer": ans,
+            "msg_id": query.message.message_id if query.message else 0,
+            "expires_at": now_ts + 300,
+        }
+        user_mention = f"<a href='tg://user?id={target_uid}'>{html.escape(query.from_user.first_name)}</a>"
+        kb = [[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]]
+        try:
+            await query.edit_message_text(
+                text=(
+                    f"🛡 <b>Human Verification Refreshed</b>\n"
+                    f"{user_mention}, please solve this math check:\n\n"
+                    f"❓ What is <b>{expr} = ?</b>"
+                ),
+                reply_markup=InlineKeyboardMarkup(kb),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+        await query.answer("⏳ Challenge refreshed, please answer the new question.")
+        return
+
+    if chosen == pending["answer"]:
+        await db.mark_user_human_verified(chat_id, target_uid)
+        _pending_human_verifications.pop(key, None)
+        await db.log_audit_action(
+            chat_id, target_uid, target_uid, "human_verified", reason="Passed math captcha"
+        )
+        await query.answer("✅ Verified! You can now send messages.", show_alert=True)
+        if query.message:
+            try:
+                await query.message.delete()
+            except TelegramError:
+                pass
+    else:
+        expr, ans, options = _build_math_challenge()
+        _pending_human_verifications[key] = {
+            "answer": ans,
+            "msg_id": query.message.message_id if query.message else 0,
+            "expires_at": now_ts + 300,
+        }
+        user_mention = f"<a href='tg://user?id={target_uid}'>{html.escape(query.from_user.first_name)}</a>"
+        kb = [[InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat_id}:{target_uid}:{opt}") for opt in options]]
+        try:
+            await query.edit_message_text(
+                text=(
+                    f"❌ <b>Wrong answer, try again!</b>\n"
+                    f"{user_mention}, solve this quick math check:\n\n"
+                    f"❓ What is <b>{expr} = ?</b>"
+                ),
+                reply_markup=InlineKeyboardMarkup(kb),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+        await query.answer("❌ Wrong answer! Try the new question.")
+
+
 async def deliver_warning_notice(
     context: ContextTypes.DEFAULT_TYPE,
     chat: Chat,
@@ -2225,15 +2327,24 @@ async def deliver_warning_notice(
             parse_mode=ParseMode.HTML,
         )
     except TelegramError as e:
-        logger.warning("Private DM warning to user %s failed (%s); falling back to group notice.", target_user_id, e)
+        logger.warning("Private DM warning to user %s failed (%s); falling back to ephemeral group notice.", target_user_id, e)
         try:
             await context.bot.send_message(
                 chat_id=chat.id,
                 text=caption_html,
                 parse_mode=ParseMode.HTML,
+                api_kwargs={"ephemeral_message_parameters": {"receiver_user_id": target_user_id}},
             )
-        except TelegramError as fallback_err:
-            logger.warning("Fallback group warning for %s also failed: %s", target_user_id, fallback_err)
+        except TelegramError as eph_err:
+            logger.warning("Ephemeral group warning for %s failed (%s); falling back to public group notice.", target_user_id, eph_err)
+            try:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=caption_html,
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError as fallback_err:
+                logger.warning("Fallback group warning for %s also failed: %s", target_user_id, fallback_err)
 
     # 2. Send warning + action buttons via DM to group admins
     admin_ids = set(await get_admin_ids(chat, context)) | set(ADMIN_USER_IDS)
@@ -2400,7 +2511,50 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _maybe_auto_react()
         await _log_for_miniapp(current_msg, chat)
         return # Admins are ignored for spam checks
-    
+
+    # --- Periodic Human Verification (Math Captcha) ---
+    if settings.get("human_verify_enabled", False):
+        is_trusted_user = await db.is_user_trusted(chat.id, user.id)
+        if not is_trusted_user:
+            interval_days = int(settings.get("human_verify_interval_days", 1) or 1)
+            is_verified = await db.is_user_human_verified(chat.id, user.id, interval_days)
+            if not is_verified:
+                await _log_for_miniapp(current_msg, chat)
+                try:
+                    await current_msg.delete()
+                except TelegramError as e:
+                    logger.debug("Failed to delete unverified message: %s", e)
+
+                key = (chat.id, user.id)
+                now_ts = time.time()
+                pending = _pending_human_verifications.get(key)
+                if not pending or now_ts > pending.get("expires_at", 0):
+                    expr, ans, options = _build_math_challenge()
+                    user_mention = f"<a href='tg://user?id={user.id}'>{html.escape(user.first_name)}</a>"
+                    kb = [[
+                        InlineKeyboardButton(str(opt), callback_data=f"hverify:{chat.id}:{user.id}:{opt}")
+                        for opt in options
+                    ]]
+                    try:
+                        prompt_msg = await context.bot.send_message(
+                            chat_id=chat.id,
+                            text=(
+                                f"🛡 <b>Human Verification Required</b>\n"
+                                f"{user_mention}, please solve this quick math check to send messages:\n\n"
+                                f"❓ What is <b>{expr} = ?</b>"
+                            ),
+                            reply_markup=InlineKeyboardMarkup(kb),
+                            parse_mode=ParseMode.HTML,
+                        )
+                        _pending_human_verifications[key] = {
+                            "answer": ans,
+                            "msg_id": prompt_msg.message_id,
+                            "expires_at": now_ts + 300,
+                        }
+                    except TelegramError as e:
+                        logger.warning("Failed to send human verification prompt: %s", e)
+                return
+
     # --- Regular User Spam Checks ---
     async def handle_spam(reason_text: str, spam_action: str = "delete_warn"):
         if spam_action == "allow": return
@@ -2663,6 +2817,7 @@ async def setup_bot_application():
     application.add_handler(CallbackQueryHandler(dashboard_callback, pattern="^(dash_|noop).*$"))
     application.add_handler(CallbackQueryHandler(top_callback, pattern=r"^top:"))
     application.add_handler(CallbackQueryHandler(verify_callback, pattern=r"^verify_"))
+    application.add_handler(CallbackQueryHandler(handle_human_verify_callback, pattern=r"^hverify:"))
     application.add_handler(CallbackQueryHandler(button, pattern="^(ntf_sel_.*|cancel_warn:.*|unmute:.*|unban:.*|rep_.*|mod_hist:.*)$")) 
     
     # ===== MESSAGE HANDLERS =====

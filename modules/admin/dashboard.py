@@ -90,6 +90,8 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         s_raid = _on_off("raid_protection")
         s_media = _on_off("media_flood_protection", True)
         s_uname = _on_off("username_required")
+        s_hverify = _on_off("human_verify_enabled")
+        hver_days = int(settings.get("human_verify_interval_days", 1) or 1)
         s_link = settings.get("link_mode", "normal").upper()
         _spam_labels = {
             "warn": "WARN",
@@ -109,6 +111,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"🚨 Raid Protection: {s_raid}\n"
             f"📸 Media Flood: {s_media}\n"
             f"👤 Username Required: {s_uname}\n"
+            f"🧮 Human Verify: {s_hverify} (every {hver_days}d)\n"
             f"🔗 Link Mode: {s_link}\n"
             f"⚡ Spam Action: {s_spam}\n"
         )
@@ -120,6 +123,8 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
              InlineKeyboardButton(f"📸 Media: {s_media}", callback_data=f"dash_tog_media:{chat_id}")],
             [InlineKeyboardButton(f"👤 Username: {s_uname}", callback_data=f"dash_tog_uname:{chat_id}"),
              InlineKeyboardButton(f"🔗 Link: {s_link}", callback_data=f"dash_cyc_link:{chat_id}")],
+            [InlineKeyboardButton(f"🧮 Verify: {s_hverify}", callback_data=f"dash_tog_hverify:{chat_id}"),
+             InlineKeyboardButton(f"📅 Re-verify: {hver_days}d", callback_data=f"dash_cyc_hverint:{chat_id}")],
             [InlineKeyboardButton(f"⚡ Spam: {s_spam}", callback_data=f"dash_cyc_spam:{chat_id}")],
             [InlineKeyboardButton("⬅️ Back", callback_data=f"dash_main:{chat_id}")]
         ]
@@ -276,6 +281,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "raid": "raid_protection",
             "media": "media_flood_protection",
             "uname": "username_required",
+            "hverify": "human_verify_enabled",
             "welc": "welcome_enabled",
             "leave": "leave_enabled",
             "xp": "xp_enabled",
@@ -297,7 +303,7 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await query.answer(f"{db_key}: {status}")
             
             # Re-render the correct panel
-            if prop in ["strict", "ml", "raid", "media", "uname"]:
+            if prop in ["strict", "ml", "raid", "media", "uname", "hverify"]:
                 await render_mod()
             elif prop in ["welc", "leave", "xp", "rep", "xpnotif"]:
                 await render_com()
@@ -306,6 +312,17 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
         
     # ===== CYCLE HANDLERS =====
+    elif action == "dash_cyc_hverint":
+        current = int(settings.get("human_verify_interval_days", 1) or 1)
+        options = [1, 3, 7, 14, 30]
+        next_val = options[(options.index(current) + 1) % len(options)] if current in options else 1
+        await db.set_chat_setting(chat_id, "human_verify_interval_days", next_val)
+        await log_action(chat_id, user.id, None, "config_change", metadata={"setting": "human_verify_interval_days", "value": next_val})
+        await query.answer(f"Re-verify interval → {next_val} day(s)")
+        settings["human_verify_interval_days"] = next_val
+        await render_mod()
+        return
+
     elif action == "dash_cyc_link":
         current = settings.get("link_mode", "normal")
         modes = ["off", "normal", "strict"]

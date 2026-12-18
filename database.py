@@ -38,6 +38,7 @@ _CHAT_SETTINGS_BOOL_FIELDS = (
     "username_required",
     "media_flood_protection",
     "private_warnings",
+    "human_verify_enabled",
 )
 
 _DEFAULT_CHAT_SETTINGS = {
@@ -65,6 +66,8 @@ _DEFAULT_CHAT_SETTINGS = {
     "username_required": False,
     "media_flood_protection": True,
     "private_warnings": False,
+    "human_verify_enabled": False,
+    "human_verify_interval_days": 1,
 }
 
 
@@ -444,6 +447,16 @@ def _setup_database_sync(conn):
                 value TEXT
             )
         """)
+
+        # 22. Human Verification (Periodic Math Captcha)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS verified_users (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                verified_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
         conn.commit()
         logging.info("Database tables verified/created.")
 
@@ -471,6 +484,8 @@ def _setup_database_sync(conn):
             ("media_flood_protection", "INTEGER DEFAULT 1"),
             ("leave_auto_delete", "INTEGER DEFAULT 0"),
             ("private_warnings", "INTEGER DEFAULT 0"),
+            ("human_verify_enabled", "INTEGER DEFAULT 0"),
+            ("human_verify_interval_days", "INTEGER DEFAULT 1"),
         ])
 
         _seed_default_achievements_sync(conn)
@@ -565,7 +580,7 @@ async def set_chat_setting(chat_id: int, setting_name: str, value):
         "xp_notifications", "flood_threshold", "flood_interval",
         "raid_threshold", "raid_window", "spam_action",
         "username_required", "media_flood_protection",
-        "private_warnings",
+        "private_warnings", "human_verify_enabled", "human_verify_interval_days",
     }
     if setting_name not in _VALID_SETTINGS:
         logging.error("Invalid setting name rejected: %s", setting_name)
@@ -2012,6 +2027,47 @@ async def clear_raid_state(chat_id: int):
         conn.execute(
             "UPDATE raid_state SET is_active = 0 WHERE chat_id = ?",
             (chat_id,),
+        )
+        conn.commit()
+
+    await _run_db(_op)
+
+
+# ================= HUMAN VERIFICATION (MATH CAPTCHA) =================
+
+async def is_user_human_verified(chat_id: int, user_id: int, interval_days: int = 1) -> bool:
+    """Returns True if the user verified within the last `interval_days` days."""
+    days = max(1, int(interval_days or 1))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    def _op(conn):
+        row = conn.execute(
+            "SELECT verified_at FROM verified_users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ).fetchone()
+        if not row or not row[0]:
+            return False
+        verified_dt = _parse_dt(row[0])
+        if not verified_dt:
+            return False
+        return verified_dt >= cutoff
+
+    return await _run_db(_op, default=False)
+
+
+async def mark_user_human_verified(chat_id: int, user_id: int):
+    """Records or refreshes a user's human verification timestamp."""
+    now_iso = _now_iso()
+
+    def _op(conn):
+        conn.execute(
+            """
+            INSERT INTO verified_users (chat_id, user_id, verified_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                verified_at = excluded.verified_at
+            """,
+            (chat_id, user_id, now_iso),
         )
         conn.commit()
 
