@@ -18,6 +18,7 @@ models/*.joblib
 # Data files
 data/
 Neon DB backup/
+*.db
 
 # Downloadable files (stored elsewhere)
 files/

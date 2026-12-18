@@ -146,8 +146,10 @@ async def calculate_risk_score(
             recommended_action = "delete_mute"
         elif configured_action in ("delete", "delete_only"):
             recommended_action = "delete_only"
-        else:
+        elif configured_action in ("delete_warn", "warn_delete"):
             recommended_action = "delete_warn"
+        else:
+            recommended_action = "warn_only"
     elif score >= 31:
         recommended_action = "monitor"
         

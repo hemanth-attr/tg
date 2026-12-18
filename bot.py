@@ -2411,8 +2411,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _log_for_miniapp(current_msg, chat)
         await db.log_member_event(chat.id, user.id, "spam_block")
 
-        try: await current_msg.delete() # Delete the actual message (new or edited)
-        except TelegramError as e: logger.error(f"Failed to delete message: {e}")
+        if spam_action != "warn_only":
+            try: await current_msg.delete() # Delete the actual message (new or edited)
+            except TelegramError as e: logger.error(f"Failed to delete message: {e}")
 
         if spam_action == "delete_only":
             await log_action(chat.id, None, user.id, "auto_delete", reason=reason_text, metadata={"spam_action": spam_action})
@@ -2500,10 +2501,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         own_channel_ids=own_channel_ids,
     )
     
-    if action in ["monitor", "delete_only", "delete_warn", "delete_mute"]:
+    if action in ["monitor", "warn_only", "delete_only", "delete_warn", "delete_mute"]:
         reason = ", ".join(factors)
         await handle_spam(f"Risk Score {score} ({reason})", spam_action=action)
-        if action in ["delete_only", "delete_warn", "delete_mute"]:
+        if action in ["warn_only", "delete_only", "delete_warn", "delete_mute"]:
             return
 
     # Per-group username requirement (uses DB setting instead of global constant)

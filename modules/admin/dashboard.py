@@ -91,7 +91,15 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         s_media = _on_off("media_flood_protection", True)
         s_uname = _on_off("username_required")
         s_link = settings.get("link_mode", "normal").upper()
-        s_spam = settings.get("spam_action", "warn").upper()
+        _spam_labels = {
+            "warn": "WARN",
+            "delete_warn": "WARN + DELETE",
+            "mute": "MUTE",
+            "ban": "BAN",
+            "delete": "DELETE",
+        }
+        raw_spam = settings.get("spam_action", "warn")
+        s_spam = _spam_labels.get(raw_spam, raw_spam.upper())
         
         text = (
             "🛡️ **Moderation Settings**\n"
@@ -313,12 +321,19 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     elif action == "dash_cyc_spam":
         current = settings.get("spam_action", "warn")
-        modes = ["warn", "mute", "ban", "delete"]
+        modes = ["warn", "delete_warn", "mute", "ban", "delete"]
+        _spam_labels = {
+            "warn": "WARN",
+            "delete_warn": "WARN + DELETE",
+            "mute": "MUTE",
+            "ban": "BAN",
+            "delete": "DELETE",
+        }
         next_mode = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "warn"
         
         await db.set_chat_setting(chat_id, "spam_action", next_mode)
         await log_action(chat_id, user.id, None, "config_change", metadata={"setting": "spam_action", "value": next_mode})
-        await query.answer(f"Spam action → {next_mode.upper()}")
+        await query.answer(f"Spam action → {_spam_labels.get(next_mode, next_mode.upper())}")
         
         settings["spam_action"] = next_mode
         await render_mod()

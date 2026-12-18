@@ -81,7 +81,7 @@ SETTINGS_SCHEMA = [
             {"key": "username_required", "label": "Require @Username", "desc": "Warn users without a public username", "type": "bool"},
             {"key": "auto_reaction", "label": "Auto-Reactions", "desc": "React to admin & channel posts", "type": "bool"},
             {"key": "link_mode", "label": "Link Filtering", "type": "select", "options": ["normal", "strict", "allow"]},
-            {"key": "spam_action", "label": "Default Spam Action", "type": "select", "options": ["warn", "mute", "delete"]},
+            {"key": "spam_action", "label": "Default Spam Action", "type": "select", "options": ["warn", "delete_warn", "mute", "ban", "delete"]},
             {"key": "flood_threshold", "label": "Flood Msg Count", "type": "int", "min": 2, "max": 20},
             {"key": "flood_interval", "label": "Flood Window (sec)", "type": "int", "min": 2, "max": 60},
             {"key": "raid_threshold", "label": "Raid Join Count", "type": "int", "min": 3, "max": 100},
