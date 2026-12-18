@@ -2244,12 +2244,18 @@ async def _delete_captcha_prompt(bot, query, chat_id: int, target_uid: int, is_e
                 },
             )
             return
-        except TelegramError:
-            pass
+        except TelegramError as e:
+            logger.warning("deleteEphemeralMessage failed (%s); falling back to standard delete.", e)
     try:
-        await query.message.delete()
-    except TelegramError:
-        pass
+        await query.delete_message()
+        return
+    except TelegramError as e:
+        logger.debug("Standard delete of captcha prompt failed (%s); clearing buttons.", e)
+    await _edit_captcha_prompt(
+        bot, query, chat_id, target_uid, is_ephemeral,
+        text="✅ <b>Verified!</b> You can now send messages.",
+        reply_markup=InlineKeyboardMarkup([]),
+    )
 
 
 async def handle_human_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
