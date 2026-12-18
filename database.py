@@ -1334,6 +1334,37 @@ async def remove_required_channel(chat_id: int):
     await _run_db(_op)
 
 
+async def update_required_channel(old_chat_id: int, new_chat_id: int, title: str, invite_url: str):
+    def _op(conn):
+        if old_chat_id == new_chat_id:
+            conn.execute(
+                "UPDATE required_channels SET title = ?, invite_url = ? WHERE chat_id = ?",
+                (title, invite_url, old_chat_id),
+            )
+        else:
+            row = conn.execute(
+                "SELECT is_active, added_by, added_at FROM required_channels WHERE chat_id = ?",
+                (old_chat_id,),
+            ).fetchone()
+            is_active = row[0] if row else 1
+            added_by = row[1] if row else None
+            added_at = row[2] if row else _now_iso()
+            conn.execute("DELETE FROM required_channels WHERE chat_id = ?", (old_chat_id,))
+            conn.execute(
+                """
+                INSERT INTO required_channels (chat_id, title, invite_url, is_active, added_by, added_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    title = excluded.title,
+                    invite_url = excluded.invite_url
+                """,
+                (new_chat_id, title, invite_url, is_active, added_by, added_at),
+            )
+        conn.commit()
+
+    await _run_db(_op)
+
+
 # ================= TEMPLATES & FILE MANAGEMENT =================
 
 def _normalize_template_row(r: dict) -> dict:

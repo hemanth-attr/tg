@@ -1094,6 +1094,37 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                 await db.add_required_channel(chat_id, title, invite_url, admin_id)
                 return {"ok": True, "message": f"Added '{title}'"}
 
+            if action == "edit":
+                old_cid = int(data.get("old_chat_id"))
+                raw_target = str(data.get("chat_id") or "").strip()
+                custom_title = (data.get("title") or "").strip()
+                invite_url = (data.get("invite_url") or "").strip()
+                if not raw_target:
+                    raise ValueError("Channel ID or @username is required")
+
+                if raw_target.lstrip("-").isdigit():
+                    new_cid = int(raw_target)
+                    title = custom_title or str(new_cid)
+                else:
+                    target = raw_target
+                    if "t.me/" in target:
+                        handle = target.rstrip("/").split("/")[-1]
+                        if not handle.startswith("+"):
+                            target = f"@{handle}"
+                    chat_obj = await ptb_app.bot.get_chat(target)
+                    new_cid = chat_obj.id
+                    title = custom_title or chat_obj.title or chat_obj.username or str(new_cid)
+                    if not invite_url:
+                        invite_url = (
+                            f"https://t.me/{chat_obj.username}" if chat_obj.username else (chat_obj.invite_link or "")
+                        )
+
+                if not invite_url:
+                    raise ValueError("Invite URL is required")
+
+                await db.update_required_channel(old_cid, new_cid, title, invite_url)
+                return {"ok": True, "message": f"Updated '{title}'"}
+
             if action == "toggle":
                 cid = int(data.get("chat_id"))
                 new_state = await db.toggle_required_channel(cid)
@@ -1897,6 +1928,20 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- EDIT CHANNEL MODAL -->
+  <div id="editChannelModal" class="modal-backdrop" onclick="if(event.target===this) closeEditChannelModal()">
+    <div class="modal-sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>Edit Required Channel</strong>
+        <button class="icon-btn" style="width:30px;height:30px;" onclick="closeEditChannelModal()">✕</button>
+      </div>
+      <input id="editChannelId" type="text" class="ctrl" placeholder="Chat ID (-100...) or @username" />
+      <input id="editChannelTitle" type="text" class="ctrl" placeholder="Channel Title" />
+      <input id="editChannelUrl" type="url" class="ctrl" placeholder="Invite URL (https://t.me/...)" />
+      <button class="btn" onclick="saveEditChannel()">💾 Save Channel</button>
+    </div>
+  </div>
+
   <!-- BOTTOM NAV -->
   <nav class="bottom-nav">
     <button class="nav-btn active" data-tab="inbox" onclick="switchTab('inbox')">💬<span>Inbox</span></button>
@@ -2183,6 +2228,9 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     closeEditFileModal();
   }
 
+  let channelsCache = [];
+  let editingChannelId = null;
+
   async function loadChannels() {
     const res = await fetch("/api/channels", { headers });
     if (!res.ok) return;
@@ -2190,6 +2238,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     $("globalForceSubToggle").checked = !!data.force_sub_enabled;
     $("joinCaptionInput").value = data.join_caption || "";
     const list = data.channels || [];
+    channelsCache = list;
 
     if (!list.length) {
       $("channelsList").innerHTML = `<div class="field-desc">No required channels — downloads are open to everyone.</div>`;
@@ -2216,10 +2265,37 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
               <input type="checkbox" ${c.is_active ? "checked" : ""} onchange="channelAction('toggle', {chat_id:${c.chat_id}})" />
               <span class="slider"></span>
             </label>
+            <button class="qa-btn" onclick="openEditChannelModal(${c.chat_id})">✏️</button>
             <button class="qa-btn danger" onclick="channelAction('delete', {chat_id:${c.chat_id}})">🗑</button>
           </div>
         </div>`;
     }).join("");
+  }
+
+  function openEditChannelModal(chatId) {
+    const c = channelsCache.find(x => Number(x.chat_id) === Number(chatId));
+    if (!c) return;
+    editingChannelId = c.chat_id;
+    $("editChannelId").value = String(c.chat_id);
+    $("editChannelTitle").value = c.title || "";
+    $("editChannelUrl").value = c.invite_url || "";
+    $("editChannelModal").classList.add("open");
+  }
+  function closeEditChannelModal() { $("editChannelModal").classList.remove("open"); }
+  async function saveEditChannel() {
+    if (editingChannelId === null) return;
+    const chat_id = $("editChannelId").value.trim();
+    const title = $("editChannelTitle").value.trim();
+    const invite_url = $("editChannelUrl").value.trim();
+    if (!chat_id) return showToast("Channel ID or @username is required", true);
+    if (!invite_url) return showToast("Invite URL is required", true);
+    await channelAction("edit", {
+      old_chat_id: editingChannelId,
+      chat_id,
+      title,
+      invite_url
+    });
+    closeEditChannelModal();
   }
 
   async function channelAction(action, payload = {}) {
