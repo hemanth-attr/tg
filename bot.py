@@ -2038,10 +2038,20 @@ async def reply_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     target_uid, reply_text = int(parts[1]), parts[2]
     try:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             target_uid,
             f"🎧 <b>Support Reply:</b>\n\n{html.escape(reply_text)}",
             parse_mode=ParseMode.HTML,
+        )
+        await db.save_group_message(
+            chat_id=target_uid,
+            chat_title=f"DM: {target_uid}",
+            msg_id=sent.message_id,
+            user_id=context.bot.id,
+            sender_name="Bot (You)",
+            username=context.bot.username,
+            text=reply_text,
+            is_bot=True,
         )
         await update.message.reply_text("✅ Reply delivered to user.")
     except TelegramError as e:
@@ -2071,6 +2081,22 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
         return
 
     user = update.effective_user
+
+    # Log private user DM into inbox storage (chat_id = user.id)
+    try:
+        dm_title = f"DM: {user.full_name or user.username or user.id}"
+        await db.save_group_message(
+            chat_id=user.id,
+            chat_title=dm_title,
+            msg_id=update.message.message_id,
+            user_id=user.id,
+            sender_name=user.full_name or str(user.id),
+            username=user.username,
+            text=text,
+            is_bot=False,
+        )
+    except Exception as e:
+        logger.debug("Failed to log private DM: %s", e)
 
     # Forward active support ticket to admins
     if context.user_data.get("awaiting_support"):

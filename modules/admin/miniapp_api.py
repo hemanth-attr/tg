@@ -369,7 +369,15 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                     "chat_title": r["chat_title"] or str(r["chat_id"]),
                     "msg_count": r["msg_count"],
                 }
-                for r in rows
+                for r in rows if int(r["chat_id"]) < 0
+            ]
+            private_chats = [
+                {
+                    "chat_id": r["chat_id"],
+                    "chat_title": r["chat_title"] or f"DM: {r['chat_id']}",
+                    "msg_count": r["msg_count"],
+                }
+                for r in rows if int(r["chat_id"]) > 0
             ]
             if req_channels:
                 channels = [
@@ -381,7 +389,7 @@ def register_miniapp_routes(flask_app, ptb_app, main_loop: asyncio.AbstractEvent
                     {"chat_id": cid, "chat_title": f"Channel: @{url.rstrip('/').split('/')[-1]}"}
                     for cid, url in CHANNEL_DATA.items()
                 ]
-            return {"groups": groups, "channels": channels}
+            return {"groups": groups, "private_chats": private_chats, "channels": channels}
 
         return jsonify(run_async(_load()))
 
@@ -2078,19 +2086,33 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     }
     const data = await res.json();
     groups = data.groups || [];
+    const privateChats = data.private_chats || [];
     channels = data.channels || [];
 
     const targets = [...groups, ...channels];
     $("annTarget").innerHTML = targets.map(t => `<option value="${t.chat_id}">${esc(t.chat_title)}</option>`).join("");
 
-    if (!groups.length) {
-      $("groupSelect").innerHTML = '<option value="">No groups logged yet</option>';
-      $("messages").innerHTML = '<div class="empty"><strong>No messages yet</strong>Send a message in a group where the bot is admin, then tap refresh.</div>';
+    const allInboxChats = [...groups, ...privateChats];
+    if (!allInboxChats.length) {
+      $("groupSelect").innerHTML = '<option value="">No chats logged yet</option>';
+      $("messages").innerHTML = '<div class="empty"><strong>No messages yet</strong>Send a message in a group or DM the bot, then tap refresh.</div>';
       return;
     }
-    $("groupSelect").innerHTML = groups.map(g => `<option value="${g.chat_id}">${esc(g.chat_title)} (${g.msg_count})</option>`).join("");
-    activeChatId = groups[0].chat_id;
-    activeChatTitle = groups[0].chat_title;
+
+    let optHtml = "";
+    if (groups.length) {
+      optHtml += `<optgroup label="Groups">${groups.map(g => `<option value="${g.chat_id}">${esc(g.chat_title)} (${g.msg_count})</option>`).join("")}</optgroup>`;
+    }
+    if (privateChats.length) {
+      optHtml += `<optgroup label="Private Chats (DMs)">${privateChats.map(d => `<option value="${d.chat_id}">💬 ${esc(d.chat_title)} (${d.msg_count})</option>`).join("")}</optgroup>`;
+    }
+    $("groupSelect").innerHTML = optHtml;
+
+    const existing = allInboxChats.find(x => Number(x.chat_id) === Number(activeChatId));
+    const chosen = existing || allInboxChats[0];
+    $("groupSelect").value = String(chosen.chat_id);
+    activeChatId = chosen.chat_id;
+    activeChatTitle = chosen.chat_title;
     await Promise.all([loadMessages(true), loadAllowedReactions()]);
   }
 
@@ -2496,7 +2518,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         $("replyPreview").textContent = selectedMsg.preview;
         $("sendBtn").textContent = "Reply";
         $("editBtn").style.display = selectedMsg.is_bot ? "inline-block" : "none";
-        const canPriv = (!selectedMsg.is_bot && selectedMsg.user_id);
+        const isGroupChat = Number(activeChatId) < 0;
+        const canPriv = (isGroupChat && !selectedMsg.is_bot && selectedMsg.user_id);
         $("userInfoBtn").style.display = canPriv ? "inline-block" : "none";
         $("privTargetBtn").style.display = canPriv ? "inline-block" : "none";
         privateTargetMode = false;

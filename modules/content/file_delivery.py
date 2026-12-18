@@ -1074,6 +1074,25 @@ async def handle_private_file_upload(update: Update, context: ContextTypes.DEFAU
     if not msg or not user:
         return
 
+    # Log private media DM into inbox storage (unless admin is in /upload or /files wizard)
+    caption_raw = (msg.caption or "").strip()
+    if not (_is_admin_user(user.id) and (caption_raw.lower().startswith("/upload") or context.user_data.get("fm_state"))):
+        media_kind = "photo" if msg.photo else ("video" if msg.video else ("audio" if msg.audio else "document"))
+        try:
+            await db.save_group_message(
+                chat_id=user.id,
+                chat_title=f"DM: {user.full_name or user.username or user.id}",
+                msg_id=msg.message_id,
+                user_id=user.id,
+                sender_name=user.full_name or str(user.id),
+                username=user.username,
+                text=caption_raw or f"[{media_kind}]",
+                media_type=media_kind,
+                is_bot=False,
+            )
+        except Exception:
+            pass
+
     # 1. Support Mode media (available to all users)
     if context.user_data.get("awaiting_support"):
         context.user_data["awaiting_support"] = False
