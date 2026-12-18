@@ -2120,10 +2120,17 @@ async def handle_private_reaction(update: Update, context: ContextTypes.DEFAULT_
     match = re.search(link_pattern, text)
 
     if not match:
-        # User sent regular text like "hi" or "give file"
-        # We redirect them to the join/verification process
         await db.log_private_user(user.id)
-        await send_join_message(update, context, "default")
+        lower_text = text.lower()
+        file_keywords = ("file", "template", "download", "zip", "getfile", "plus ui", "leaf")
+        if any(kw in lower_text for kw in file_keywords):
+            await send_join_message(update, context, "default")
+        elif not context.user_data.get("dm_ack_sent"):
+            context.user_data["dm_ack_sent"] = True
+            await update.message.reply_text(
+                "💬 Message received! An admin will reply to you here.\n"
+                "Use /getfile anytime if you're looking for downloads."
+            )
         return
 
     # Extract Chat ID
